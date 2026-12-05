@@ -1,0 +1,14 @@
+# CMake build directories
+build/
+cmake-build-*/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Compiled binaries
+*.exe
+*.obj
+*.pdb
+*.ilk
