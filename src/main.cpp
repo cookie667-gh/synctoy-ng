@@ -63,6 +63,13 @@ int main(int argc, char* argv[])
                   << ": " << issue.error.message() << '\n';
     }
 
+    for (const auto& directory : result.incomplete_directories)
+    {
+        std::cerr << "Incomplete directory: "
+                  << (directory.empty() ? "." : directory.string())
+                  << '\n';
+    }
+
     std::cout << "\nEntries: " << result.entries.size()
               << "\nIssues: " << result.issues.size()
               << "\nScan complete: " << (result.complete() ? "yes" : "no")
