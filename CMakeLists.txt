@@ -11,4 +11,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(synctoy-ng
     src/main.cpp
+    src/directory_scanner.cpp
+)
+
+target_include_directories(synctoy-ng PRIVATE
+    include
 )
