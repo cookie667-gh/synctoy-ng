@@ -1,6 +1,8 @@
 #include "synctoy/directory_scanner.h"
 
+#include <algorithm>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace synctoy
@@ -34,6 +36,20 @@ ScanResult scan_directory(const std::filesystem::path& root)
         return result;
     }
 
+    auto mark_incomplete = [&](const std::filesystem::path& directory)
+    {
+        const auto relative =
+            directory.lexically_relative(absolute_root);
+
+        const auto it = std::find(
+            result.incomplete_directories.begin(),
+            result.incomplete_directories.end(),
+            relative);
+
+        if (it == result.incomplete_directories.end())
+            result.incomplete_directories.push_back(relative);
+    };
+
     std::vector<std::filesystem::path> pending_directories;
     pending_directories.push_back(absolute_root);
 
@@ -54,6 +70,8 @@ ScanResult scan_directory(const std::filesystem::path& root)
                 ScanOperation::enumerate_directory,
                 ec
             });
+
+            mark_incomplete(current_directory);
             ec.clear();
             continue;
         }
@@ -75,6 +93,8 @@ ScanResult scan_directory(const std::filesystem::path& root)
                     ScanOperation::inspect_entry,
                     ec
                 });
+
+                mark_incomplete(current_directory);
                 ec.clear();
             }
             else
@@ -99,6 +119,8 @@ ScanResult scan_directory(const std::filesystem::path& root)
                             ScanOperation::inspect_entry,
                             ec
                         });
+
+                        mark_incomplete(current_directory);
                         ec.clear();
                     }
                     else
@@ -116,20 +138,26 @@ ScanResult scan_directory(const std::filesystem::path& root)
                     entry.type = EntryType::other;
                 }
 
-                const auto write_time = iterator->last_write_time(ec);
+                // Do not follow symbolic links when reading metadata.
+                if (entry.type != EntryType::symlink)
+                {
+                    const auto write_time = iterator->last_write_time(ec);
 
-                if (ec)
-                {
-                    result.issues.push_back({
-                        relative_path,
-                        ScanOperation::inspect_entry,
-                        ec
-                    });
-                    ec.clear();
-                }
-                else
-                {
-                    entry.last_write_time = write_time;
+                    if (ec)
+                    {
+                        result.issues.push_back({
+                            relative_path,
+                            ScanOperation::inspect_entry,
+                            ec
+                        });
+
+                        mark_incomplete(current_directory);
+                        ec.clear();
+                    }
+                    else
+                    {
+                        entry.last_write_time = write_time;
+                    }
                 }
 
                 result.entries.push_back(std::move(entry));
@@ -144,6 +172,8 @@ ScanResult scan_directory(const std::filesystem::path& root)
                     ScanOperation::enumerate_directory,
                     ec
                 });
+
+                mark_incomplete(current_directory);
                 ec.clear();
                 break;
             }

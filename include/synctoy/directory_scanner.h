@@ -27,6 +27,9 @@ struct ScanResult
     std::vector<FileEntry> entries;
     std::vector<ScanIssue> issues;
 
+    // Directories whose scan encountered an error.
+    std::vector<std::filesystem::path> incomplete_directories;
+
     // A root error means the directory tree could not be scanned.
     std::error_code root_error;
 
