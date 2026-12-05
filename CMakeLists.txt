@@ -9,11 +9,35 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_executable(synctoy-ng
-    src/main.cpp
+add_library(synctoy_core
     src/directory_scanner.cpp
 )
 
-target_include_directories(synctoy-ng PRIVATE
+target_include_directories(synctoy_core PUBLIC
     include
 )
+
+add_executable(synctoy-ng
+    src/main.cpp
+)
+
+target_link_libraries(synctoy-ng PRIVATE
+    synctoy_core
+)
+
+include(CTest)
+
+if(BUILD_TESTING)
+    add_executable(synctoy-tests
+        tests/directory_scanner_tests.cpp
+    )
+
+    target_link_libraries(synctoy-tests PRIVATE
+        synctoy_core
+    )
+
+    add_test(
+        NAME directory_scanner_tests
+        COMMAND synctoy-tests
+    )
+endif()
