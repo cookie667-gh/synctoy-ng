@@ -58,12 +58,25 @@ format uses explicit entry tags and has a fixed time scale across platforms.
   64 MiB, entries at 1,000,000 per inventory, root fields at 4096 bytes, and
   paths at 256 components and 4096 bytes including implicit separators. Each
   component is limited to 1024 bytes.
+- A single 128 MiB decoded-memory budget applies to both inventories and their
+  root bindings. Accounting charges 128 bytes per entry, 64 bytes per path
+  component, and the UTF-8 length plus one byte per component or root text
+  field. Counts and text lengths are charged before reserving entry and
+  component storage or constructing strings. The serializer applies the same
+  budget so it cannot produce a buffer the decoder would reject for this limit.
+  This is a fixed accounting bound for decoded data. Actual process memory
+  also depends on the input buffer, allocator and container implementation.
+  Exceeding either size limit rejects the entire snapshot.
 - Paths are nonempty and strictly sorted by their exact UTF-8 components, using
   lexicographic byte order. Duplicates are rejected. The codec preserves case
   and Unicode spelling. The portable component profile rejects empty names, dot
-  components, separators, ASCII control characters, Windows-reserved punctuation
-  and device names, and names ending with a dot or space. These checks also reject
-  some names accepted by Linux. No entry is renamed or omitted.
+  components, separators, ASCII control characters (0x00–0x1f and 0x7f),
+  Windows-reserved punctuation and device names, and names ending with a dot or
+  space. These checks also reject some names accepted by Linux. No entry is
+  renamed or omitted.
+- A recorded ancestor must be a directory. Regular files, symlinks, reparse
+  points and other non-directory entries cannot have descendants. The codec
+  does not require every ancestor to be recorded.
 - File size is allowed only on regular files. Modification time is allowed on
   regular files, directories and other entries. Symlinks and reparse points have
   neither metadata field. A missing field is distinct from a recorded zero.

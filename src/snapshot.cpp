@@ -13,6 +13,12 @@ namespace
 constexpr std::array<std::uint8_t, 8> magic{'S', 'T', 'N', 'G', 'S', 'N', 'A', 'P'};
 constexpr std::uint32_t format_version = 1;
 constexpr std::size_t max_snapshot_bytes = 64 * 1024 * 1024;
+constexpr std::size_t max_decoded_bytes = 128 * 1024 * 1024;
+// Fixed charges keep the accepted data independent of the standard library.
+constexpr std::size_t entry_charge = 128;
+constexpr std::size_t component_charge = 64;
+static_assert(sizeof(SnapshotEntry) <= entry_charge);
+static_assert(sizeof(std::u8string) <= component_charge);
 constexpr std::size_t max_entries = 1'000'000; // per inventory
 constexpr std::size_t min_entry_bytes = 7;
 constexpr std::size_t max_components = 256;
@@ -106,6 +112,22 @@ private:
     std::vector<std::uint8_t> bytes_;
 };
 
+class DecodedBudget
+{
+public:
+    void charge(std::size_t bytes)
+    {
+        if (bytes > remaining_)
+            throw SnapshotFormatError("snapshot exceeds the 128 MiB decoded inventory budget");
+        remaining_ -= bytes;
+    }
+
+    void charge_text(std::size_t length) { charge(length + 1); }
+
+private:
+    std::size_t remaining_ = max_decoded_bytes;
+};
+
 class Reader
 {
 public:
@@ -135,13 +157,12 @@ public:
         return static_cast<T>(result);
     }
 
-    std::u8string text(std::size_t max_bytes)
+    std::span<const std::uint8_t> text(std::size_t max_bytes)
     {
         const auto length = integer<std::uint16_t>();
         if (length == 0 || length > max_bytes)
             throw SnapshotFormatError("invalid UTF-8 field length");
-        const auto bytes = take(length);
-        return {bytes.begin(), bytes.end()};
+        return take(length);
     }
 
 private:
@@ -234,7 +255,7 @@ void validate_path_component(std::u8string_view component)
 
     if (component.back() == u8'.' || component.back() == u8' '
         || component.find_first_of(u8"<>:\"/\\|?*") != std::u8string_view::npos
-        || std::ranges::any_of(component, [](char8_t ch) { return ch < 0x20; })
+        || std::ranges::any_of(component, [](char8_t ch) { return ch < 0x20 || ch == 0x7f; })
         || reserved_device_name(component))
     {
         throw SnapshotFormatError("path component is invalid or reserved on Windows or Linux");
@@ -303,8 +324,20 @@ void validate_entry(const SnapshotEntry& entry, const SnapshotEntry* previous)
     }
     if (bytes > max_path_bytes)
         throw SnapshotFormatError("relative path is too long");
-    if (previous && previous->relative_path >= path)
-        throw SnapshotFormatError("duplicate or out-of-order relative path");
+    if (previous)
+    {
+        const auto& preceding_path = previous->relative_path;
+        if (preceding_path >= path)
+            throw SnapshotFormatError("duplicate or out-of-order relative path");
+
+        // A path's descendants are contiguous in component order. If any
+        // exist, the entry immediately following that path is a descendant.
+        if (previous->type != EntryType::directory && preceding_path.size() < path.size()
+            && std::equal(preceding_path.begin(), preceding_path.end(), path.begin()))
+        {
+            throw SnapshotFormatError("entry descends from a non-directory");
+        }
+    }
 
     if (entry.size && entry.type != EntryType::regular_file)
         throw SnapshotFormatError("file size is only valid for a regular file");
@@ -335,22 +368,24 @@ void write_entry(Writer& writer, const SnapshotEntry& entry)
     }
 }
 
-SnapshotEntry read_entry(Reader& reader)
+SnapshotEntry read_entry(Reader& reader, DecodedBudget& budget)
 {
     SnapshotEntry entry;
     const auto count = reader.integer<std::uint16_t>();
     if (count == 0 || count > max_components || count > reader.remaining() / 3)
         throw SnapshotFormatError("invalid path component count");
 
+    budget.charge(count * component_charge);
     entry.relative_path.reserve(count);
     auto path_bytes = static_cast<std::size_t>(count - 1);
     for (std::uint16_t i = 0; i < count; ++i)
     {
-        auto component = reader.text(max_component_bytes);
+        const auto component = reader.text(max_component_bytes);
         path_bytes += component.size();
         if (path_bytes > max_path_bytes)
             throw SnapshotFormatError("relative path is too long");
-        entry.relative_path.push_back(std::move(component));
+        budget.charge_text(component.size());
+        entry.relative_path.emplace_back(component.begin(), component.end());
     }
 
     entry.type = decode_type(reader.integer<std::uint8_t>());
@@ -377,11 +412,15 @@ SnapshotEntry read_entry(Reader& reader)
 }
 
 void write_section(Writer& writer, std::uint8_t side, const RootBinding& binding,
-                   const Inventory& inventory)
+                   const Inventory& inventory, DecodedBudget& budget)
 {
     validate_binding(binding);
     if (inventory.entries.size() > max_entries)
         throw SnapshotFormatError("too many inventory entries");
+
+    budget.charge_text(binding.location.size());
+    budget.charge_text(binding.identity.size());
+    budget.charge(inventory.entries.size() * entry_charge);
 
     writer.integer(side);
     const auto length_offset = writer.size();
@@ -397,6 +436,9 @@ void write_section(Writer& writer, std::uint8_t side, const RootBinding& binding
         try
         {
             validate_entry(entry, previous);
+            budget.charge(entry.relative_path.size() * component_charge);
+            for (const auto& component : entry.relative_path)
+                budget.charge_text(component.size());
             write_entry(writer, entry);
         }
         catch (const SnapshotFormatError& error)
@@ -408,18 +450,19 @@ void write_section(Writer& writer, std::uint8_t side, const RootBinding& binding
     writer.finish_section(length_offset);
 }
 
-Inventory read_section(Reader& reader, std::uint8_t side, const RootBinding& expected_binding)
+Inventory read_section(Reader& reader, std::uint8_t side, const RootBinding& expected_binding,
+                       DecodedBudget& budget)
 {
     if (reader.integer<std::uint8_t>() != side)
         throw SnapshotFormatError("unexpected snapshot section marker");
     const auto length = reader.integer<std::uint32_t>();
     Reader section(reader.take(length));
 
-    const RootBinding binding{
-        section.text(max_binding_field_bytes), section.text(max_binding_field_bytes)
-    };
-    validate_binding(binding);
-    if (binding != expected_binding)
+    const auto location = section.text(max_binding_field_bytes);
+    const auto identity = section.text(max_binding_field_bytes);
+    validate_binding(expected_binding);
+    if (!std::ranges::equal(location, expected_binding.location)
+        || !std::ranges::equal(identity, expected_binding.identity))
         throw SnapshotFormatError(side == left_tag ? "left root binding mismatch"
                                                    : "right root binding mismatch");
 
@@ -427,12 +470,17 @@ Inventory read_section(Reader& reader, std::uint8_t side, const RootBinding& exp
     if (count > max_entries || count > section.remaining() / min_entry_bytes)
         throw SnapshotFormatError("invalid inventory entry count");
 
+    // The verified binding will be copied into the returned snapshot.
+    budget.charge_text(location.size());
+    budget.charge_text(identity.size());
+    budget.charge(count * entry_charge);
     Inventory inventory;
+    inventory.entries.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i)
     {
         try
         {
-            auto entry = read_entry(section);
+            auto entry = read_entry(section, budget);
             validate_entry(entry, inventory.entries.empty() ? nullptr : &inventory.entries.back());
             inventory.entries.push_back(std::move(entry));
         }
@@ -459,8 +507,9 @@ std::vector<std::uint8_t> serialize_snapshot(const PairSnapshot& snapshot)
     writer.integer(format_version);
     writer.bytes(snapshot.pair.id);
     writer.integer(snapshot.generation);
-    write_section(writer, left_tag, snapshot.pair.left, snapshot.left);
-    write_section(writer, right_tag, snapshot.pair.right, snapshot.right);
+    DecodedBudget budget;
+    write_section(writer, left_tag, snapshot.pair.left, snapshot.left, budget);
+    write_section(writer, right_tag, snapshot.pair.right, snapshot.right, budget);
     return writer.finish();
 }
 
@@ -494,8 +543,9 @@ PairSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes, const Syn
     if (expected_pair.left.location == expected_pair.right.location)
         throw SnapshotFormatError("left and right root locations must differ");
 
-    auto left = read_section(reader, left_tag, expected_pair.left);
-    auto right = read_section(reader, right_tag, expected_pair.right);
+    DecodedBudget budget;
+    auto left = read_section(reader, left_tag, expected_pair.left, budget);
+    auto right = read_section(reader, right_tag, expected_pair.right, budget);
     if (reader.remaining() != 0)
         throw SnapshotFormatError("unexpected data after snapshot sections");
     return {expected_pair, generation, std::move(left), std::move(right)};
