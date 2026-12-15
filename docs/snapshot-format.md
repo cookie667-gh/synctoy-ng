@@ -1,0 +1,75 @@
+# Snapshot format v1
+
+The public types and buffer codec are declared in `include/synctoy/snapshot.h`.
+`SyncPair` binds a nonzero 128-bit pair ID to ordered left and right roots.
+`PairSnapshot` holds that pair, one generation number and two inventories.
+`serialize_snapshot` produces a complete byte buffer.
+`deserialize_snapshot` requires the expected pair and can also check an
+expected generation. Invalid data raises `SnapshotFormatError`. A successful
+parse returns both inventories together.
+
+## Byte layout
+
+All integers are little-endian. Widths below are in bytes. There is no padding.
+ASCII literals are stored as bytes. A text field is a two-byte unsigned length
+followed by that many UTF-8 bytes, without a terminator. All text fields are
+nonempty and exclude NUL.
+
+| Order | Field | Encoding |
+| --- | --- | --- |
+| 1 | Magic | Eight bytes, `STNGSNAP` |
+| 2 | Format version | u32, currently 1 |
+| 3 | Pair ID | 16 bytes in caller-supplied order, all-zero value reserved |
+| 4 | Generation | u64, minimum 1 |
+| 5 | Left section | Section tagged `L` (0x4c) |
+| 6 | Right section | Section tagged `R` (0x52) |
+| 7 | CRC32C | u32 over all preceding bytes |
+
+CRC32C uses the reflected Castagnoli polynomial `0x82f63b78`, with initial
+value and final XOR both set to `0xffffffff`. It detects accidental corruption.
+
+Each section starts with its one-byte tag and a u32 payload length. The
+length counts only the bytes following the length field in this section.
+The payload contains the root location text, the expected root identity text,
+a u32 entry count, and exactly that many inventory entries. The two locations
+must differ. Locations and identities are opaque values compared byte for byte
+to the expected pair, in their original side order.
+
+Each entry consists of the following fields in order.
+
+| Field | Encoding |
+| --- | --- |
+| Path | u16 component count, then one text field per component |
+| Entry type | u8, 1 regular file, 2 directory, 3 symlink, 4 other, 5 reparse point |
+| Metadata flags | u8, bit 0 means size is present, bit 1 means modification time is present |
+| Size | u64 byte count, present only when bit 0 is set |
+| Modification time | i64 seconds (two's complement) and u32 nanoseconds, present only when bit 1 is set |
+
+Seconds are measured from the Unix epoch, rounded toward negative infinity.
+The fraction is in 0 through 999,999,999. For example, a quarter second before
+the epoch is represented by seconds `-1` and nanoseconds `750000000`. The
+format uses explicit entry tags and has a fixed time scale across platforms.
+
+## Validation and limits
+
+- All sections must occur once, in order, and consume their declared lengths.
+  The checksum ends the buffer. Unknown versions, flags and tags are rejected.
+- The parser checks the declared lengths before reading and bounds buffers at
+  64 MiB, entries at 1,000,000 per inventory, root fields at 4096 bytes, and
+  paths at 256 components and 4096 bytes including implicit separators. Each
+  component is limited to 1024 bytes.
+- Paths are nonempty and strictly sorted by their exact UTF-8 components, using
+  lexicographic byte order. Duplicates are rejected. The codec preserves case
+  and Unicode spelling. The portable component profile rejects empty names, dot
+  components, separators, ASCII control characters, Windows-reserved punctuation
+  and device names, and names ending with a dot or space. These checks also reject
+  some names accepted by Linux. No entry is renamed or omitted.
+- File size is allowed only on regular files. Modification time is allowed on
+  regular files, directories and other entries. Symlinks and reparse points have
+  neither metadata field. A missing field is distinct from a recorded zero.
+
+The codec checks the stored binding against the caller's expected binding.
+Live root identification, native path and timestamp conversion, case or Unicode
+aliasing on a particular destination, generation discovery and publication are
+responsibilities of subsequent layers. The codec operates only on supplied
+buffers and introduces no file I/O or dependency.
