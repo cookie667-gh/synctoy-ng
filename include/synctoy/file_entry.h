@@ -12,7 +12,8 @@ enum class EntryType
     regular_file,
     directory,
     symlink,
-    other
+    other,
+    reparse_point
 };
 
 struct FileEntry

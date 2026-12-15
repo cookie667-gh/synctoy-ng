@@ -18,9 +18,30 @@ const char* entry_type_name(synctoy::EntryType type)
         return "Symlink";
     case synctoy::EntryType::other:
         return "Other";
+    case synctoy::EntryType::reparse_point:
+        return "Reparse point";
     }
 
     return "Unknown";
+}
+
+const char* scan_operation_name(synctoy::ScanOperation operation)
+{
+    switch (operation)
+    {
+    case synctoy::ScanOperation::inspect_entry:
+        return "inspect entry";
+    case synctoy::ScanOperation::enumerate_directory:
+        return "enumerate directory";
+    case synctoy::ScanOperation::open_directory:
+        return "open directory";
+    case synctoy::ScanOperation::read_file_size:
+        return "read file size";
+    case synctoy::ScanOperation::read_last_write_time:
+        return "read modification time";
+    }
+
+    return "unknown operation";
 }
 
 }
@@ -37,8 +58,10 @@ int main(int argc, char* argv[])
 
     if (result.root_error)
     {
-        std::cerr << "Cannot scan root directory: "
-                  << result.root_error.message() << '\n';
+        std::cerr << "Cannot scan root directory";
+        if (!result.issues.empty())
+            std::cerr << " (" << scan_operation_name(result.issues.front().operation) << ')';
+        std::cerr << ": " << result.root_error.message() << '\n';
         return 2;
     }
 
@@ -60,6 +83,7 @@ int main(int argc, char* argv[])
     {
         std::cerr << "Warning: "
                   << issue.relative_path.string()
+                  << " (" << scan_operation_name(issue.operation) << ")"
                   << ": " << issue.error.message() << '\n';
     }
 

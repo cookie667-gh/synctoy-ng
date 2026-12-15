@@ -41,12 +41,22 @@ if(BUILD_TESTING)
         synctoy_core
     )
 
+    target_include_directories(synctoy-tests PRIVATE src)
+
     add_test(
         NAME directory_scanner_tests
         COMMAND synctoy-tests
     )
 
     if(SYNCTOY_ENABLE_INTEGRATION_TESTS AND WIN32)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows_scanner_tests.cpp")
+            message(FATAL_ERROR
+                "SYNCTOY_ENABLE_INTEGRATION_TESTS requires tests/windows_scanner_tests.cpp. "
+                "The Windows integration suite is not implemented. "
+                "Configure with -DSYNCTOY_ENABLE_INTEGRATION_TESTS=OFF to run the scanner tests."
+            )
+        endif()
+
         add_executable(synctoy-integration-tests
             tests/windows_scanner_tests.cpp
         )
