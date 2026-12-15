@@ -27,6 +27,11 @@ target_link_libraries(synctoy-ng PRIVATE
 
 include(CTest)
 
+option(SYNCTOY_ENABLE_INTEGRATION_TESTS
+    "Enable platform-specific integration tests"
+    OFF
+)
+
 if(BUILD_TESTING)
     add_executable(synctoy-tests
         tests/directory_scanner_tests.cpp
@@ -40,4 +45,20 @@ if(BUILD_TESTING)
         NAME directory_scanner_tests
         COMMAND synctoy-tests
     )
+
+    if(SYNCTOY_ENABLE_INTEGRATION_TESTS AND WIN32)
+        add_executable(synctoy-integration-tests
+            tests/windows_scanner_tests.cpp
+        )
+
+        target_link_libraries(synctoy-integration-tests PRIVATE
+            synctoy_core
+        )
+
+        add_test(
+            NAME windows_scanner_tests
+            COMMAND synctoy-integration-tests
+        )
+    endif()
 endif()
+
