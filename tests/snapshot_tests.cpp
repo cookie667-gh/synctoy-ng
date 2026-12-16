@@ -109,13 +109,21 @@ void set_checksum(Bytes& bytes)
 }
 
 Bytes put_entries(const Bytes& left, std::uint32_t left_count,
-                  const Bytes& right = {}, std::uint32_t right_count = 0)
+                  const Bytes& right = {}, std::uint32_t right_count = 0,
+                  std::size_t right_identity_padding = 0)
 {
     auto bytes = empty_wire;
     const auto right_entry_count = bytes.size() - checksum_size - sizeof(std::uint32_t);
+    const auto identity_length_offset =
+        right_entry_count - pair.right.identity.size() - sizeof(std::uint16_t);
+    const auto identity_length = pair.right.identity.size() + right_identity_padding;
+    bytes.at(identity_length_offset) = static_cast<std::uint8_t>(identity_length);
+    bytes.at(identity_length_offset + 1) = static_cast<std::uint8_t>(identity_length >> 8);
+    bytes.insert(bytes.begin() + right_entry_count, right_identity_padding, 'x');
+
     set_u32(bytes, right_section_start + 1,
-        empty_right_payload_size + static_cast<std::uint32_t>(right.size()));
-    set_u32(bytes, right_entry_count, right_count);
+        empty_right_payload_size + static_cast<std::uint32_t>(right.size() + right_identity_padding));
+    set_u32(bytes, right_entry_count + right_identity_padding, right_count);
     bytes.insert(bytes.end() - checksum_size, right.begin(), right.end());
 
     set_u32(bytes, left_section_length, empty_left_payload_size + static_cast<std::uint32_t>(left.size()));
@@ -365,9 +373,13 @@ void test_non_directory_descendants()
 
 void test_shared_decoded_budget()
 {
-    // Each side is within budget alone. Together the many short components
-    // exceed the decoded budget while the complete wire buffer is under 64 MiB.
-    constexpr std::uint32_t count = 4500;
+    // 256 short components per entry keep the wire buffer small. The final
+    // component has five digits, and all other components have one byte.
+    constexpr std::size_t entry_cost = 128 + 256 * 64 + 255 * 2 + 6;
+    constexpr std::size_t root_cost = 30; // /left, left-id, /right, right-id plus four terminators
+    constexpr std::uint32_t count = 3941;
+    constexpr std::size_t identity_padding = 128 * 1024 * 1024 - 2 * count * entry_cost - root_cost;
+
     Bytes entries;
     std::vector<std::u8string> path(256, u8"a");
     for (std::uint32_t i = 0; i < count; ++i)
@@ -378,15 +390,22 @@ void test_shared_decoded_budget()
         entries.insert(entries.end(), bytes.begin(), bytes.end());
     }
 
-    auto snapshot = deserialize_snapshot(put_entries(entries, count), pair);
-    require(snapshot.left.entries.size() == count, "left inventory alone exceeds budget");
-    const auto right = put_entries({}, 0, entries, count);
-    snapshot.right = deserialize_snapshot(right, pair).right;
-    require(snapshot.right.entries.size() == count, "right inventory alone exceeds budget");
+    auto expected_pair = pair;
+    expected_pair.right.identity.append(identity_padding, u8'x');
+    auto snapshot = deserialize_snapshot(
+        put_entries(entries, count, entries, count, identity_padding), expected_pair);
+    require(snapshot.left.entries.size() == count && snapshot.right.entries.size() == count,
+        "an exact-budget snapshot did not return both inventories");
 
+    snapshot.pair.right.identity.push_back(u8'x');
     expect_error([&] { (void)serialize_snapshot(snapshot); }, "128 MiB decoded inventory budget");
     snapshot = {};
-    expect_invalid(put_entries(entries, count, entries, count), "128 MiB decoded inventory budget");
+
+    // Extend only the right root identity so the combined cost rises by one byte.
+    expected_pair.right.identity.push_back(u8'x');
+    const auto over_budget = put_entries(entries, count, entries, count, identity_padding + 1);
+    expect_error([&] { (void)deserialize_snapshot(over_budget, expected_pair); },
+        "128 MiB decoded inventory budget");
 }
 
 } // namespace

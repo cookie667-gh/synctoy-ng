@@ -8,6 +8,10 @@ The public types and buffer codec are declared in `include/synctoy/snapshot.h`.
 expected generation. Invalid data raises `SnapshotFormatError`. A successful
 parse returns both inventories together.
 
+The binary layout of v1 is unchanged. The current implementation applies
+stricter validation and may reject older v1 snapshots that previous
+implementations accepted.
+
 ## Byte layout
 
 All integers are little-endian. Widths below are in bytes. There is no padding.
