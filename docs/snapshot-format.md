@@ -102,7 +102,7 @@ when the right root identity adds one byte. [Public API](../include/synctoy/snap
 The implementation was introduced in `69010fb`, hardened in `dcb33a3`, and
 given exact budget-boundary coverage in `e01c9e6`. Both CTest suites passed on
 Linux with GCC 14.2 in Debug, Release, and with UndefinedBehaviorSanitizer.
-Native Windows verification is pending.
+Native Windows verification passed on Windows 11 Pro with Visual Studio 18 2026 (MSVC 19.50, Windows SDK 10.0.26100). Both Debug and Release builds succeeded; both CTest suites passed in both configurations.
 
 Further work covers native path and timestamp conversion, live root identity
 verification, snapshot discovery and publication, and synchronization planning
