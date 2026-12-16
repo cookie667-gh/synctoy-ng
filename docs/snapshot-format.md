@@ -90,3 +90,20 @@ Live root identification, native path and timestamp conversion, case or Unicode
 aliasing on a particular destination, generation discovery and publication are
 responsibilities of subsequent layers. The codec operates only on supplied
 buffers and introduces no file I/O or dependency.
+
+## Work package 2b status
+
+The paired snapshot model and in-memory v1 codec are implemented. The decoder
+validates pair and generation metadata, CRC32C, entry ordering, path components
+and recorded ancestors. Both inventories share a 128 MiB decoded-data budget.
+The regression suite exercises acceptance at the exact limit and rejection
+when the right root identity adds one byte. [Public API](../include/synctoy/snapshot.h) · [Snapshot tests](../tests/snapshot_tests.cpp)
+
+The implementation was introduced in `69010fb`, hardened in `dcb33a3`, and
+given exact budget-boundary coverage in `e01c9e6`. Both CTest suites passed on
+Linux with GCC 14.2 in Debug, Release, and with UndefinedBehaviorSanitizer.
+Native Windows verification is pending.
+
+Further work covers native path and timestamp conversion, live root identity
+verification, snapshot discovery and publication, and synchronization planning
+and execution.
