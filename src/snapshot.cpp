@@ -1,5 +1,7 @@
 #include "synctoy/snapshot.h"
 
+#include "snapshot_binary.h"
+
 #include <algorithm>
 #include <concepts>
 #include <string_view>
@@ -12,7 +14,8 @@ namespace
 
 constexpr std::array<std::uint8_t, 8> magic{'S', 'T', 'N', 'G', 'S', 'N', 'A', 'P'};
 constexpr std::uint32_t format_version = 1;
-constexpr std::size_t max_snapshot_bytes = 64 * 1024 * 1024;
+using detail::crc32c;
+using detail::max_snapshot_bytes;
 constexpr std::size_t max_decoded_bytes = 128 * 1024 * 1024;
 // Fixed charges keep the accepted data independent of the standard library.
 constexpr std::size_t entry_charge = 128;
@@ -30,31 +33,6 @@ constexpr std::uint8_t left_tag = 'L';
 constexpr std::uint8_t right_tag = 'R';
 constexpr std::uint8_t has_size = 1;
 constexpr std::uint8_t has_time = 2;
-
-constexpr auto make_crc32c_table()
-{
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t i = 0; i < table.size(); ++i)
-    {
-        auto remainder = i;
-        for (int bit = 0; bit < 8; ++bit)
-        {
-            const auto polynomial = (remainder & 1) != 0 ? 0x82f63b78u : 0u;
-            remainder = (remainder >> 1) ^ polynomial;
-        }
-        table[i] = remainder;
-    }
-    return table;
-}
-
-std::uint32_t crc32c(std::span<const std::uint8_t> bytes)
-{
-    static constexpr auto table = make_crc32c_table();
-    std::uint32_t crc = 0xffffffffu;
-    for (const auto byte : bytes)
-        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xffu];
-    return crc ^ 0xffffffffu;
-}
 
 class Writer
 {

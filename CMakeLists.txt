@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(synctoy_core
     src/directory_scanner.cpp
     src/snapshot.cpp
+    src/snapshot_store.cpp
 )
 
 target_include_directories(synctoy_core PUBLIC
@@ -52,6 +53,16 @@ if(BUILD_TESTING)
     add_executable(synctoy-snapshot-tests tests/snapshot_tests.cpp)
     target_link_libraries(synctoy-snapshot-tests PRIVATE synctoy_core)
     add_test(NAME snapshot_tests COMMAND synctoy-snapshot-tests)
+
+    add_executable(synctoy-snapshot-store-tests tests/snapshot_store_tests.cpp)
+    target_link_libraries(synctoy-snapshot-store-tests PRIVATE synctoy_core)
+    add_test(NAME snapshot_store_tests COMMAND synctoy-snapshot-store-tests)
+    set_tests_properties(snapshot_store_tests PROPERTIES TIMEOUT 30)
+
+    if(WIN32)
+        add_test(NAME snapshot_store_unc_tests COMMAND synctoy-snapshot-store-tests --unc)
+        set_tests_properties(snapshot_store_unc_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
 
     if(SYNCTOY_ENABLE_INTEGRATION_TESTS AND WIN32)
         if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows_scanner_tests.cpp")

@@ -104,6 +104,7 @@ given exact budget-boundary coverage in `e01c9e6`. Both CTest suites passed on
 Linux with GCC 14.2 in Debug, Release, and with UndefinedBehaviorSanitizer.
 Native Windows verification passed on Windows 11 Pro with Visual Studio 18 2026 (MSVC 19.50, Windows SDK 10.0.26100). Both Debug and Release builds succeeded; both CTest suites passed in both configurations.
 
-Further work covers native path and timestamp conversion, live root identity
-verification, snapshot discovery and publication, and synchronization planning
-and execution.
+The read-only store resolves the generation named by `CURRENT` in work package
+2c.1. Further work covers native path and timestamp conversion, live root
+identity verification, publication, and synchronization planning and execution.
+[Snapshot store](snapshot-store.md)
