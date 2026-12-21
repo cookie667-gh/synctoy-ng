@@ -30,3 +30,7 @@ record which tests ran on Linux and native Windows, and list Windows
 cross-build results separately. Document known limits and outstanding checks.
 
 - Snapshot codec, binary format, validation rules, and the status of work package 2b. [Snapshot format v1](docs/snapshot-format.md)
+
+## Work-package results
+
+Each completed work package records its verification and relevant logs under `artifacts/<work-package>/<version>/`. The required format and publication rules are defined in [AGENTS.md](AGENTS.md) and [the results workflow](docs/results-workflow.md).
