@@ -99,3 +99,11 @@ valid marker and referenced snapshot, a marker with a damaged CRC, and a
 valid marker whose snapshot file is missing. On success it removes the
 fixture files and directories it created. On failure it leaves the
 reported test directory for inspection if creation succeeded.
+
+## Windows verification follow-up (2n.1)
+
+The follow-up addresses the directory sharing guard used during execution and
+the scan metadata used for approval. The verification record distinguishes
+the original native failures from the corrected worktree's Linux tests,
+Windows cross-builds and pending native reruns.
+[2n.1 findings and verification status](windows-verification-2n.1.md)

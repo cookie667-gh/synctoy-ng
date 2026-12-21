@@ -13,10 +13,20 @@ ctest --test-dir build -C Debug --output-on-failure
 
 The build requires CMake 3.25 or newer and a C++20 compiler.
 
+## Project status
+
+Work package 2n.1 addresses two failures reported on native Windows 11 with
+MSVC 19.50. Linux Debug and Release passed all seven CTest suites for the
+corrected worktree. Windows x64 Debug and Release cross-builds passed.
+Native reruns on NTFS and the read-only UNC/SMB check remain pending.
+The implementation and regression tests remain local to the corrected
+worktree. [2n.1 findings and verification status](docs/windows-verification-2n.1.md)
+
 ## Project documentation
 
-Update the relevant documentation alongside changes to behavior, data formats,
-or work package status. Record verified platforms and outstanding checks when
-closing a work package.
+At the close of each work package, update the README, the project status and
+the affected technical documentation under `docs/`. Summarize the changes,
+record which tests ran on Linux and native Windows, and list Windows
+cross-build results separately. Document known limits and outstanding checks.
 
 - Snapshot codec, binary format, validation rules, and the status of work package 2b. [Snapshot format v1](docs/snapshot-format.md)
