@@ -1,0 +1,252 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d67f8171003fc94f9f5bc46e1ef742c8c3c9b172..70cb1ac4f29996399e3ddb770b78a8b1381b1939 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -61,6 +61,11 @@ if(BUILD_TESTING)
+     target_include_directories(synctoy-execution-journal-tests PRIVATE src)
+     add_test(NAME execution_journal_tests COMMAND synctoy-execution-journal-tests)
+     set_tests_properties(execution_journal_tests PROPERTIES TIMEOUT 30)
++    if(WIN32)
++        add_test(NAME ntfs_replacement_regression_tests
++            COMMAND synctoy-execution-journal-tests --ntfs-replacement-regressions)
++        set_tests_properties(ntfs_replacement_regression_tests PROPERTIES TIMEOUT 30)
++    endif()
+ 
+     target_link_libraries(synctoy-tests PRIVATE
+         synctoy_core
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index 8188cab17f8d689e7b012a3aa333ec8cb91717e4..712ffcfb6bcae3aef8f3db3feec5c6cc3f556020 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -25,6 +25,7 @@
+ #define NOMINMAX
+ #endif
+ #include <windows.h>
++#include <winternl.h>
+ #endif
+ 
+ namespace
+@@ -1599,6 +1600,200 @@ fs::path replacement_backup(const Fixture& temp, const ExecutionJournal& journal
+     return temp.right_root() / fs::path(backup->path.back());
+ }
+ 
++#ifdef _WIN32
++using NtfsTestHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
++
++NtfsTestHandle ntfs_test_handle(HANDLE handle, const char* message)
++{
++    if (!handle || handle == INVALID_HANDLE_VALUE)
++        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), message);
++    return {handle, CloseHandle};
++}
++
++template<class Function>
++Function ntfs_test_function(const char* name)
++{
++    const auto address = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
++    check(address != nullptr, "required NTFS test API is unavailable");
++    return reinterpret_cast<Function>(address);
++}
++
++void test_ntfs_rename_share_modes()
++{
++    constexpr DWORD read_delete = FILE_SHARE_READ | FILE_SHARE_DELETE;
++    constexpr ULONG sharing_violation = 0xc0000043u;
++    using Open = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
++        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
++    using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
++    using Convert = ULONG (NTAPI*)(NTSTATUS);
++    const auto open = ntfs_test_function<Open>("NtCreateFile");
++    const auto set = ntfs_test_function<Set>("NtSetInformationFile");
++    const auto convert = ntfs_test_function<Convert>("RtlNtStatusToDosError");
++
++    // A, B and C reproduce the native matrix. D tries a competing rename
++    // with an independent open while B's guard is still live.
++    for (const auto variant : {'A', 'B', 'C', 'D'})
++    {
++        Fixture temp(false);
++        const auto directory = temp.right_root();
++        const auto target = directory / "target";
++        const auto moved = directory / "moved";
++        Fixture::write(target, "old-approved");
++        const auto original = inspect_execution_object(directory, {u8"target"});
++        const auto parent = ntfs_test_handle(CreateFileW(directory.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
++            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
++            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr), "cannot protect fixture parent");
++        constexpr DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT;
++        const auto attributes = ntfs_test_handle(CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES,
++            read_delete | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, flags, nullptr), "cannot inspect fixture target");
++        const auto reader = ntfs_test_handle(CreateFileW(target.c_str(), FILE_READ_DATA | FILE_READ_ATTRIBUTES,
++            read_delete, nullptr, OPEN_EXISTING, flags, nullptr), "cannot retain fixture target reader");
++        const auto guard = variant == 'A' ? NtfsTestHandle{nullptr, CloseHandle}
++            : ntfs_test_handle(ReOpenFile(attributes.get(), GENERIC_READ,
++                variant == 'C' ? FILE_SHARE_READ : read_delete, flags), "cannot open fixture target guard");
++        if (variant == 'D')
++        {
++            check(MoveFileExW(target.c_str(), moved.c_str(), 0) != FALSE,
++                "FILE_SHARE_DELETE unexpectedly prevented a competing name change");
++            check(!fs::exists(target) && inspect_execution_object(directory, {u8"moved"}) == original
++                && read_fixture_file(moved) == "old-approved",
++                "competing rename did not preserve the original object at its new name");
++            continue;
++        }
++
++        wchar_t stage_name[] = L"stage";
++        UNICODE_STRING name{5 * sizeof(wchar_t), 5 * sizeof(wchar_t), stage_name};
++        OBJECT_ATTRIBUTES object{};
++        object.Length = sizeof(object);
++        object.RootDirectory = parent.get();
++        object.ObjectName = &name;
++        object.Attributes = 0x1040; // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
++        IO_STATUS_BLOCK opened{};
++        HANDLE raw = INVALID_HANDLE_VALUE;
++        const auto create_status = open(&raw, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE,
++            &object, &opened, nullptr, 0, FILE_SHARE_READ, 2, 0x00200020, nullptr, 0);
++        check(create_status == 0, "cannot create native replacement stage");
++        auto stage = ntfs_test_handle(raw, "cannot retain replacement stage");
++        constexpr std::string_view contents = "new-approved";
++        DWORD written{};
++        check(WriteFile(stage.get(), contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr)
++            && written == contents.size() && FlushFileBuffers(stage.get()), "cannot write fixture stage");
++        BY_HANDLE_FILE_INFORMATION staged{};
++        check(GetFileInformationByHandle(stage.get(), &staged) != FALSE, "cannot identify fixture stage");
++
++        struct RenameInformation
++        {
++            ULONG flags;
++            HANDLE root;
++            ULONG name_bytes;
++            wchar_t name[7];
++        } request{0x03, parent.get(), 6 * sizeof(wchar_t), L"target"};
++        IO_STATUS_BLOCK renamed{};
++        const auto status = set(stage.get(), &renamed, &request,
++            static_cast<ULONG>(offsetof(RenameInformation, name) + request.name_bytes), 65);
++        std::cout << "NTFS variant " << variant << " NTSTATUS=0x" << std::hex
++                  << static_cast<ULONG>(status) << std::dec << " Win32=" << convert(status) << '\n';
++        stage.reset();
++        if (variant == 'C')
++        {
++            check(static_cast<ULONG>(status) == sharing_violation && convert(status) == ERROR_SHARING_VIOLATION,
++                "deny-DELETE target guard did not refuse the atomic replacement with the measured status");
++            check(inspect_execution_object(directory, {u8"target"}) == original
++                && read_fixture_file(target) == "old-approved" && read_fixture_file(directory / "stage") == contents,
++                "a refused native replacement changed the original or the stage");
++        }
++        else
++        {
++            const auto installed = ntfs_test_handle(CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES,
++                read_delete | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, flags, nullptr), "cannot open installed fixture");
++            BY_HANDLE_FILE_INFORMATION actual{};
++            check(status == 0 && !fs::exists(directory / "stage") && read_fixture_file(target) == contents
++                && GetFileInformationByHandle(installed.get(), &actual)
++                && actual.dwVolumeSerialNumber == staged.dwVolumeSerialNumber
++                && actual.nFileIndexHigh == staged.nFileIndexHigh && actual.nFileIndexLow == staged.nFileIndexLow,
++                "A or B did not replace the target with the staged data");
++        }
++    }
++}
++
++void test_ntfs_production_replacement_refusal_and_recovery()
++{
++    Fixture temp;
++    const SnapshotStore store(temp.store());
++    const auto plan = replacement_plan(temp);
++    const auto baseline = store.load_latest(temp.sync_pair());
++    const auto marker = read_fixture_file(temp.store() / "CURRENT");
++    const auto target = temp.right_root() / "note";
++    const auto original = inspect_execution_object(temp.right_root(), {u8"note"});
++    fs::path backup, stage;
++    std::string failed_journal;
++    {
++        ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
++        session.start(another_run, plan.approval);
++        {
++            auto prepared = session.prepare_operation(0);
++            try
++            {
++                (void)session.replace_file(prepared);
++                throw std::runtime_error("replacement succeeded despite the deny-DELETE target guard");
++            }
++            catch (const std::system_error& error)
++            {
++                const auto code = error.code();
++                if (code != std::error_code(ERROR_SHARING_VIOLATION, std::system_category()))
++                    throw std::runtime_error(std::string("expected Win32 ERROR_SHARING_VIOLATION (32), got ")
++                        + code.category().name() + ':' + std::to_string(code.value()) + " from " + error.what());
++                if (!std::string_view(error.what()).starts_with("cannot atomically replace approved file:"))
++                    throw std::runtime_error(std::string("expected 'cannot atomically replace approved file:' prefix, got: ")
++                        + error.what());
++            }
++        }
++        const auto progress = session.journal()->progress().front();
++        check(session.recovery_required() && !session.journal()->terminal()
++            && progress.progress == OperationProgress::begun && !progress.result
++            && progress.installation && progress.installation->events ==
++                std::vector{InstallationEvent::intent, InstallationEvent::uncertain}
++            && progress.backup && progress.backup->progress == StagingProgress::ready
++            && progress.staging && progress.staging->progress == StagingProgress::ready,
++            "refused rename did not retain the durable recovery intent and artifacts");
++        backup = replacement_backup(temp, *session.journal());
++        stage = temp.right_root() / fs::path(progress.staging->path.back());
++        failed_journal = read_fixture_file(temp.journal());
++    }
++    const auto require_retained_state = [&]
++    {
++        check(read_fixture_file(backup) == "abc" && read_fixture_file(stage) == "new approved bytes"
++            && baseline && baseline->generation == 1 && store.load_latest(temp.sync_pair()) == baseline
++            && read_fixture_file(temp.store() / "CURRENT") == marker
++            && !fs::exists(temp.store() / "snapshot-00000000000000000002.bin"),
++            "refused replacement or rejected recovery altered backup, stage or snapshot");
++    };
++    require_retained_state();
++    check(inspect_execution_object(temp.right_root(), {u8"note"}) == original
++        && read_fixture_file(target) == "abc", "refused production rename altered the original");
++
++    ExecutionJournalSession recovery(temp.coordinator(), temp.store(), ExecutionSessionMode::recovery_only);
++    const auto approved = recovery.assess_recovery();
++    check(approved.disposition == RecoveryDisposition::resume && approved.operations.size() == 1
++        && approved.operations.front().state == RecoveryOperationState::staged,
++        "untouched original and verified artifacts were not recoverable after reopening");
++    const auto saved_original = temp.staging() / "original";
++    fs::rename(target, saved_original);
++    Fixture::write(target, "abc");
++    const auto foreign = inspect_execution_object(temp.right_root(), {u8"note"});
++    check(foreign.identity != original.identity && foreign.content == original.content,
++        "fixture did not substitute a different object with the original content");
++    check(recovery.assess_recovery().disposition == RecoveryDisposition::blocked,
++        "recovery accepted a foreign target with matching bytes");
++    rejects<ExecutionJournalError>([&] { (void)recovery.resume_recovery(approved); });
++    check(inspect_execution_object(temp.right_root(), {u8"note"}) == foreign
++        && read_fixture_file(target) == "abc" && read_fixture_file(saved_original) == "abc"
++        && read_fixture_file(temp.journal()) == failed_journal,
++        "stale recovery authorization altered a foreign file or the journal");
++    require_retained_state();
++}
++#endif
++
+ void test_replacement_retains_backup()
+ {
+     Fixture temp;
+@@ -2597,6 +2792,22 @@ int main(int argc, char* argv[])
+ #if defined(__linux__) || defined(_WIN32)
+     const auto command = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+ #ifdef _WIN32
++    if (command == "--ntfs-replacement-regressions")
++    {
++        try
++        {
++            test_ntfs_rename_share_modes();
++            std::cout << "PASS: native NTFS replacement share modes\n";
++            test_ntfs_production_replacement_refusal_and_recovery();
++            std::cout << "PASS: production refusal preserves original, backup, journal and snapshot; recovery blocks a foreign target\n";
++            return 0;
++        }
++        catch (const std::exception& error)
++        {
++            std::cerr << "FAIL: NTFS replacement regression: " << error.what() << '\n';
++            return 1;
++        }
++    }
+     if (command.starts_with("--removal-crash-"))
+     {
+         try

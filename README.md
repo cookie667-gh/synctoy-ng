@@ -22,6 +22,14 @@ Native reruns on NTFS and the read-only UNC/SMB check remain pending.
 The implementation and regression tests remain local to the corrected
 worktree. [2n.1 findings and verification status](docs/windows-verification-2n.1.md)
 
+Work package 2n.2 records the native NTFS replacement diagnosis and the
+test assertion correction. Linux Debug and Release each passed seven
+CTest suites. Windows x64 cross-builds passed in both configurations,
+with nine suites listed and no Windows execution. The corrected test
+still needs native MSVC verification. Windows replacement behavior
+remains unchanged.
+[2n.2 results and verification](artifacts/2n.2/v1/summary.md)
+
 ## Project documentation
 
 At the close of each work package, update the README, the project status and

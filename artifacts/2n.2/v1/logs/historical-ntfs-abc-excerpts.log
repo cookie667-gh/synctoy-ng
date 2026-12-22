@@ -1,0 +1,50 @@
+Historical native NTFS standalone fixture, supplied by the user.
+Selected output lines only. Not a run of the 2n.2 CTest suite.
+
+ntfs-rename-A.log SHA-256 b718fac54a33a97667a4bcd20b609ebbc4b67a1b8435ea19a469df7cb89efbea
+1: CASE A action=replace recovered_stage=0
+17: parent-replace stage=0000000000000150 parent=000000000000010C class=65 flags=0x03 NTSTATUS=0x0 IOSB_STATUS=0x0 Win32=0
+19: RESULT mode=A Win32=0 target=stage-id bytes=new-approved backup_ok=1
+20: CASE A action=write recovered_stage=0
+44: RESULT mode=A Win32=32 target=original-id bytes=old-approved backup_ok=1
+45: CASE A action=delete-open recovered_stage=0
+69: RESULT mode=A Win32=0 target=original-id bytes=old-approved backup_ok=1
+70: CASE A action=rename recovered_stage=0
+94: RESULT mode=A Win32=0 target=absent-or-inaccessible bytes= backup_ok=1
+95: CASE A action=delete recovered_stage=0
+119: RESULT mode=A Win32=0 target=absent-or-inaccessible bytes= backup_ok=1
+120: CASE A action=posix recovered_stage=0
+143: child-competing-rename stage=00000000000000FC parent=00000000000000F8 class=65 flags=0x03 NTSTATUS=0x0 IOSB_STATUS=0x0 Win32=0
+146: RESULT mode=A Win32=0 target=other-id bytes=external backup_ok=1
+
+ntfs-rename-B.log SHA-256 81d690a778b68cb25db243014f33c41a08eead0bd83cc0521a8a64ac994fbf10
+1: CASE B action=replace recovered_stage=0
+18: parent-replace stage=0000000000000138 parent=00000000000000FC class=65 flags=0x03 NTSTATUS=0x0 IOSB_STATUS=0x0 Win32=0
+20: RESULT mode=B Win32=0 target=stage-id bytes=new-approved backup_ok=1
+21: CASE B action=write recovered_stage=0
+46: RESULT mode=B Win32=32 target=original-id bytes=old-approved backup_ok=1
+47: CASE B action=delete-open recovered_stage=0
+72: RESULT mode=B Win32=0 target=original-id bytes=old-approved backup_ok=1
+73: CASE B action=rename recovered_stage=0
+98: RESULT mode=B Win32=0 target=absent-or-inaccessible bytes= backup_ok=1
+99: CASE B action=delete recovered_stage=0
+124: RESULT mode=B Win32=0 target=absent-or-inaccessible bytes= backup_ok=1
+125: CASE B action=posix recovered_stage=0
+149: child-competing-rename stage=00000000000000FC parent=00000000000000F8 class=65 flags=0x03 NTSTATUS=0x0 IOSB_STATUS=0x0 Win32=0
+152: RESULT mode=B Win32=0 target=other-id bytes=external backup_ok=1
+
+ntfs-rename-C.log SHA-256 53734a4f24e05657dbba8968f0524cd264e49ee5f657c08f3939e7996703fcf3
+1: CASE C action=replace recovered_stage=0
+18: parent-replace stage=0000000000000138 parent=00000000000000FC class=65 flags=0x03 NTSTATUS=0xc0000043 IOSB_STATUS=0x0 Win32=32
+20: RESULT mode=C Win32=32 target=original-id bytes=old-approved backup_ok=1
+21: CASE C action=write recovered_stage=0
+46: RESULT mode=C Win32=32 target=original-id bytes=old-approved backup_ok=1
+47: CASE C action=delete-open recovered_stage=0
+72: RESULT mode=C Win32=32 target=original-id bytes=old-approved backup_ok=1
+73: CASE C action=rename recovered_stage=0
+98: RESULT mode=C Win32=32 target=original-id bytes=old-approved backup_ok=1
+99: CASE C action=delete recovered_stage=0
+124: RESULT mode=C Win32=32 target=original-id bytes=old-approved backup_ok=1
+125: CASE C action=posix recovered_stage=0
+149: child-competing-rename stage=00000000000000F4 parent=00000000000000F0 class=65 flags=0x03 NTSTATUS=0xc0000043 IOSB_STATUS=0x0 Win32=32
+152: RESULT mode=C Win32=32 target=original-id bytes=old-approved backup_ok=1

@@ -1,0 +1,9 @@
+[ 36%] Built target synctoy_core
+[ 47%] Built target synctoy-tests
+[ 57%] Built target synctoy-ng
+[ 63%] Building CXX object CMakeFiles/synctoy-execution-journal-tests.dir/tests/execution_journal_tests.cpp.o
+[ 73%] Built target synctoy-snapshot-tests
+[ 84%] Built target synctoy-sync-preview-tests
+[ 94%] Built target synctoy-snapshot-store-tests
+[100%] Linking CXX executable synctoy-execution-journal-tests
+[100%] Built target synctoy-execution-journal-tests

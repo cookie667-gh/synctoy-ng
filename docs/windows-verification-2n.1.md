@@ -75,3 +75,11 @@ CTest suites on local NTFS, including the new regressions and the first
 CLI synchronization. Confirm that MSVC no longer issues C4333 and record
 the separate read-only UNC/SMB result when a test share is available.
 UNC/SMB writes remain out of scope.
+
+## 2n.2 follow-up
+
+Native standalone NTFS diagnostics reproduced the replacement failure
+with the deny-delete target guard and demonstrated competing name changes
+when delete sharing was enabled. The follow-up corrects the regression
+assertion and records the remaining production limitation.
+[2n.2 results and native verification instructions](../artifacts/2n.2/v1/summary.md)

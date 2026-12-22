@@ -1,0 +1,30 @@
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index fbae6c2f95b8ca4c77294ba52bb45b7cdf20415d..712ffcfb6bcae3aef8f3db3feec5c6cc3f556020 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -1732,10 +1732,21 @@ void test_ntfs_production_replacement_refusal_and_recovery()
+         session.start(another_run, plan.approval);
+         {
+             auto prepared = session.prepare_operation(0);
+-            const auto error = rejects<std::system_error>([&] { (void)session.replace_file(prepared); });
+-            check(error.code() == std::error_code(ERROR_SHARING_VIOLATION, std::system_category())
+-                && std::string_view(error.what()).starts_with("cannot atomically replace approved file"),
+-                "production did not fail at the native rename");
++            try
++            {
++                (void)session.replace_file(prepared);
++                throw std::runtime_error("replacement succeeded despite the deny-DELETE target guard");
++            }
++            catch (const std::system_error& error)
++            {
++                const auto code = error.code();
++                if (code != std::error_code(ERROR_SHARING_VIOLATION, std::system_category()))
++                    throw std::runtime_error(std::string("expected Win32 ERROR_SHARING_VIOLATION (32), got ")
++                        + code.category().name() + ':' + std::to_string(code.value()) + " from " + error.what());
++                if (!std::string_view(error.what()).starts_with("cannot atomically replace approved file:"))
++                    throw std::runtime_error(std::string("expected 'cannot atomically replace approved file:' prefix, got: ")
++                        + error.what());
++            }
+         }
+         const auto progress = session.journal()->progress().front();
+         check(session.recovery_required() && !session.journal()->terminal()
