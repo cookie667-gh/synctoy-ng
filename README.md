@@ -62,3 +62,10 @@ cross-build results separately. Document known limits and outstanding checks.
 ## Work-package results
 
 Each completed work package records its verification and relevant logs under `artifacts/<work-package>/<version>/`. The required format and publication rules are defined in [AGENTS.md](AGENTS.md) and [the results workflow](docs/results-workflow.md).
+
+## Windows NTFS lock diagnostic (2n.6)
+
+The standalone diagnostic exercises Transactional NTFS, file and directory
+oplocks, and the two-step exchange using separate processes and synthetic
+fixtures. Native MSVC x64 builds and local NTFS execution are pending.
+[2n.6 status and test design](artifacts/2n.6/v1/summary.md)

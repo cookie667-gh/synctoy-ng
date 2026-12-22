@@ -112,3 +112,13 @@ expose an absent target name between operations. The two-process
 protocol and native MSVC instructions are available. No new native
 Windows runtime results are available for this work package.
 [2n.5 findings and verification status](../artifacts/2n.5/v1/summary.md)
+
+## 2n.6 follow-up
+
+A standalone diagnostic is prepared in the local worktree. It records
+system-call outcomes, file identities, process barriers, oplock breaks and
+acknowledgements, and visible namespace states of the two-rename sequence.
+The syntax check ran without code generation. Native MSVC Debug and Release
+builds and NTFS measurements remain pending. The diagnostic has no effect on
+the production replacement path.
+[2n.6 test status](../artifacts/2n.6/v1/summary.md)
