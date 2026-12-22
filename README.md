@@ -30,6 +30,13 @@ still needs native MSVC verification. Windows replacement behavior
 remains unchanged.
 [2n.2 results and verification](artifacts/2n.2/v1/summary.md)
 
+Work package 2n.3 reviewed the remaining atomic replacement failure on
+Windows NTFS. The reported MSVC Debug and Release runs still return
+Win32 32 for production replacement. The dedicated refusal regression
+was reported as passing. The current backend has no verified way to
+replace a file atomically while retaining its target-name protection.
+[2n.3 decision record and test status](artifacts/2n.3/v1/summary.md)
+
 ## Project documentation
 
 At the close of each work package, update the README, the project status and

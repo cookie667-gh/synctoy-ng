@@ -44,7 +44,7 @@ Each `summary.md` records:
 2. Generate the result bundle from the actual run outputs. Do not reconstruct logs or results from memory.
 3. Update README/status and affected technical documentation.
 4. Inspect the worktree and staged diff; ensure the publication contains only documentation and result artifacts.
-5. Commit and push that documentation/results-only change to `codex/2c1-unc-smb-tests`.
+5. Automatically commit and push that documentation/results-only change to `codex/2c1-unc-smb-tests` at work-package completion, unless the user restricts publication for that task.
 6. Report the resulting commit SHA and artifact path in the task summary.
 
 Source-code and test-code publication is a separate action and still requires the user's explicit approval. If the native platform is unavailable, publish the truthful partial result and leave native verification explicitly pending.

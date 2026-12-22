@@ -83,3 +83,13 @@ with the deny-delete target guard and demonstrated competing name changes
 when delete sharing was enabled. The follow-up corrects the regression
 assertion and records the remaining production limitation.
 [2n.2 results and native verification instructions](../artifacts/2n.2/v1/summary.md)
+
+## 2n.3 follow-up
+
+The Windows target guard that prevents competing name changes also
+blocks the application's own NTFS replacement. Both native MSVC
+configurations were reported to return Win32 32. The dedicated refusal
+regression was reported as passing. The 2n.3 review considered other
+Windows APIs and kept the existing guard because no replacement with
+equivalent target-name protection was demonstrated.
+[2n.3 decision record and test status](../artifacts/2n.3/v1/summary.md)

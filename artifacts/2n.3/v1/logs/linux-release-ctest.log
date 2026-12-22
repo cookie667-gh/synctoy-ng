@@ -1,0 +1,20 @@
+Internal ctest changing into directory: <work>/build-release
+Test project <work>/build-release
+    Start 1: execution_journal_tests
+1/7 Test #1: execution_journal_tests ..........   Passed    2.57 sec
+    Start 2: directory_scanner_tests
+2/7 Test #2: directory_scanner_tests ..........   Passed    0.00 sec
+    Start 3: snapshot_tests
+3/7 Test #3: snapshot_tests ...................   Passed    0.37 sec
+    Start 4: sync_preview_tests
+4/7 Test #4: sync_preview_tests ...............   Passed    0.01 sec
+    Start 5: preview_cli_tests
+5/7 Test #5: preview_cli_tests ................   Passed    0.06 sec
+    Start 6: sync_cli_tests
+6/7 Test #6: sync_cli_tests ...................   Passed    0.94 sec
+    Start 7: snapshot_store_tests
+7/7 Test #7: snapshot_store_tests .............   Passed    0.11 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Total Test time (real) =   4.06 sec

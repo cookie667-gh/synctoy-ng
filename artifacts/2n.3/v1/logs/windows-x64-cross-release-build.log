@@ -1,0 +1,7 @@
+[ 36%] Built target synctoy_core
+[ 47%] Built target synctoy-ng
+[ 57%] Built target synctoy-tests
+[ 68%] Built target synctoy-snapshot-tests
+[ 78%] Built target synctoy-execution-journal-tests
+[ 89%] Built target synctoy-sync-preview-tests
+[100%] Built target synctoy-snapshot-store-tests
