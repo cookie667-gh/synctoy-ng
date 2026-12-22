@@ -1,0 +1,6 @@
+Static C++ syntax check. No code generation, linking or execution.
+clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)
+Target: x86_64-w64-windows-gnu
+Thread model: posix
+Command: x86_64-w64-mingw32-clang++ -std=c++20 -fsyntax-only -D_M_X64=100 -D_MSC_FULL_VER=0 -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -Wall -Wextra -Wpedantic txf_target_handle_probe.cpp
+Exit code: 0

@@ -127,3 +127,10 @@ The later reported Debug and Release TxF runs blocked a competing rename
 and returned Win32 5 for the application rename. An open target handle
 is the leading explanation. The disambiguating controls remain pending.
 [TxF failure analysis](../artifacts/2n.6/v1/txf-failure-analysis.md)
+
+## 2n.7 follow-up
+
+The A/B/C TxF control uses identical fixtures and holds, closes, or omits
+the transacted target handle. Concurrent access is excluded from this
+control. Native Debug and Release build and runtime results are pending.
+[2n.7 verification status](../artifacts/2n.7/v1/summary.md)

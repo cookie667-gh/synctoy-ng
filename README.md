@@ -80,3 +80,10 @@ pending native controls are recorded separately.
 The comparison of FreeFileSync, rsync and SyncToy 2.1 proposes preserving
 conflicting versions while keeping the existing destination name intact.
 [2o findings and implementation plan](artifacts/2o-sync-strategy-research/v1/summary.md)
+
+## TxF target-handle control (2n.7)
+
+The standalone A/B/C control isolates whether an open transacted target
+handle explains Win32 error 5. Static syntax checking completed. Native
+MSVC x64 builds and local NTFS measurements remain pending.
+[2n.7 control and verification status](artifacts/2n.7/v1/summary.md)
