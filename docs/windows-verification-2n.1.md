@@ -115,10 +115,15 @@ Windows runtime results are available for this work package.
 
 ## 2n.6 follow-up
 
-A standalone diagnostic is prepared in the local worktree. It records
+The standalone diagnostic was published in commit `eeda22b`. It records
 system-call outcomes, file identities, process barriers, oplock breaks and
 acknowledgements, and visible namespace states of the two-rename sequence.
 The syntax check ran without code generation. Native MSVC Debug and Release
 builds and NTFS measurements remain pending. The diagnostic has no effect on
 the production replacement path.
 [2n.6 test status](../artifacts/2n.6/v1/summary.md)
+
+The later reported Debug and Release TxF runs blocked a competing rename
+and returned Win32 5 for the application rename. An open target handle
+is the leading explanation. The disambiguating controls remain pending.
+[TxF failure analysis](../artifacts/2n.6/v1/txf-failure-analysis.md)

@@ -69,3 +69,8 @@ The standalone diagnostic exercises Transactional NTFS, file and directory
 oplocks, and the two-step exchange using separate processes and synthetic
 fixtures. Native MSVC x64 builds and local NTFS execution are pending.
 [2n.6 status and test design](artifacts/2n.6/v1/summary.md)
+
+In the reported native TxF run a competing rename was blocked, while
+the application rename failed before commit. The suspected cause and
+pending native controls are recorded separately.
+[TxF failure analysis](artifacts/2n.6/v1/txf-failure-analysis.md)

@@ -1,6 +1,6 @@
 # 2n.6 v1 | Eigenständiger Windows-Sperrtest
 
-Der lokale Arbeitsstand enthält ein eigenständiges MSVC-x64-Projekt
+Dieses Verzeichnis enthält ein eigenständiges MSVC-x64-Projekt
 für drei NTFS-Diagnosen. Produktionscode und Projekt-Build
 wurden für 2n.6 nicht geändert.
 
@@ -22,6 +22,10 @@ Das Programm ist noch nicht nativ verifiziert. Hier wird keinem
 Kandidaten die geforderte Sicherheit zugeschrieben.
 [Testergebnisse](test-results.md)
 
+Die spätere native TxF-Laufmeldung und ihre technische Bewertung stehen
+im separaten [TxF-Bericht](txf-failure-analysis.md). Die Angaben oben
+beziehen sich auf den ursprünglichen Abschlussstand.
+
 Lokale Ausgangsrevision `d52241ce57a4e00c50bb7b313af994fdb0bcf6fc`
 mit den vorhandenen uncommitteten Projektänderungen.
 Die Prüfsummen identifizieren die uncommitteten Diagnosequellen.
@@ -29,9 +33,9 @@ Die Prüfsummen identifizieren die uncommitteten Diagnosequellen.
 - `CMakeLists.txt` · SHA-256 `3a0827e573c9499e0983bd2ef4f533e1f5581be78870aaf326d8e57bf7cc0cae`
 - `ntfs_lock_probe.cpp` · SHA-256 `c4ad0f5a78b9f4160f1892a079b7d9d9f65a564d327cc651589fb85f71f83bfa`
 
-Die Veröffentlichung umfasst nur die Projektdokumentation und
-den Protokollstatus. Die beiden eigenständigen Quelldateien bleiben
-lokal. Die Build- und Laufbefehle, Matrix und Auswertungsregeln sind
+Dokumentation und Protokollstatus wurden zuerst veröffentlicht.
+Die beiden eigenständigen Quelldateien folgten nach Freigabe im
+separaten Commit `eeda22b`. Die Build- und Laufbefehle, Matrix und Auswertungsregeln sind
 im Prüfdesign dokumentiert.
 [Prüfdesign](test-design.md) · [Protokolle](logs/README.md)
 

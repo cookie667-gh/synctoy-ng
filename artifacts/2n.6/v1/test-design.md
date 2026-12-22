@@ -2,9 +2,9 @@
 
 Der Sperrtest hat ein eigenes CMake-Projekt. Er bindet keine
 SyncToy-NG-Bibliothek ein. Die Quelldateien liegen im Arbeitsstand
-unter `artifacts/2n.6/v1/`. Voraussetzung für die folgenden Befehle
-ist der lokale Stand mit diesen Quelldateien. Der veröffentlichte
-Dokumentationsstand enthält sie erst nach gesonderter Freigabe.
+unter `artifacts/2n.6/v1/`. Für die folgenden Befehle den
+Arbeitsbranch `codex/2c1-unc-smb-tests` ab Commit `eeda22b`
+verwenden.
 
 ## Build und Wiederholung
 
