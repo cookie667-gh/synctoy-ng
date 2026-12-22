@@ -102,3 +102,13 @@ namespace with a separate execution identity. No equivalent protection
 was demonstrated for the current desktop model. This review did not
 change implementation or test expectations and did not add native runs.
 [2n.4 result and decision](../artifacts/2n.4/v1/summary.md)
+
+## 2n.5 follow-up
+
+The analysis separates oplock notifications from operations that wait
+for acknowledgement and evaluates a transacted writer as a local NTFS
+candidate. Two exclusive renames preserve collision detection but may
+expose an absent target name between operations. The two-process
+protocol and native MSVC instructions are available. No new native
+Windows runtime results are available for this work package.
+[2n.5 findings and verification status](../artifacts/2n.5/v1/summary.md)

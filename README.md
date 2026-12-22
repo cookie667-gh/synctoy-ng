@@ -43,6 +43,13 @@ model. An exclusively managed local NTFS target would require a separate
 execution identity and native verification before enabling replacement.
 [2n.4 decision and verification status](artifacts/2n.4/v1/summary.md)
 
+Work package 2n.5 specifies native probes for oplock acknowledgements
+and a Transactional NTFS writer. It also examines a pair of exclusive
+renames. That approach leaves an interval in which the target name is
+absent. Native validation is pending and production replacement
+remains blocked.
+[2n.5 analysis and native test matrix](artifacts/2n.5/v1/summary.md)
+
 ## Project documentation
 
 At the close of each work package, update the README, the project status and
