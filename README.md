@@ -74,3 +74,9 @@ In the reported native TxF run a competing rename was blocked, while
 the application rename failed before commit. The suspected cause and
 pending native controls are recorded separately.
 [TxF failure analysis](artifacts/2n.6/v1/txf-failure-analysis.md)
+
+## Synchronization strategy research (2o)
+
+The comparison of FreeFileSync, rsync and SyncToy 2.1 proposes preserving
+conflicting versions while keeping the existing destination name intact.
+[2o findings and implementation plan](artifacts/2o-sync-strategy-research/v1/summary.md)
