@@ -37,6 +37,12 @@ was reported as passing. The current backend has no verified way to
 replace a file atomically while retaining its target-name protection.
 [2n.3 decision record and test status](artifacts/2n.3/v1/summary.md)
 
+Work package 2n.4 evaluated alternative Windows rename APIs and protection
+models. Production replacement remains blocked in the current desktop
+model. An exclusively managed local NTFS target would require a separate
+execution identity and native verification before enabling replacement.
+[2n.4 decision and verification status](artifacts/2n.4/v1/summary.md)
+
 ## Project documentation
 
 At the close of each work package, update the README, the project status and

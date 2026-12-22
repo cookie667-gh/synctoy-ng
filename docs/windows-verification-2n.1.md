@@ -93,3 +93,12 @@ regression was reported as passing. The 2n.3 review considered other
 Windows APIs and kept the existing guard because no replacement with
 equivalent target-name protection was demonstrated.
 [2n.3 decision record and test status](../artifacts/2n.3/v1/summary.md)
+
+## 2n.4 follow-up
+
+The Windows production replacement remains blocked. The expanded analysis
+covers rename APIs, oplocks, transactional NTFS and a managed target
+namespace with a separate execution identity. No equivalent protection
+was demonstrated for the current desktop model. This review did not
+change implementation or test expectations and did not add native runs.
+[2n.4 result and decision](../artifacts/2n.4/v1/summary.md)
