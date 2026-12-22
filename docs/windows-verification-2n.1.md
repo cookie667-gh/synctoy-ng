@@ -134,3 +134,12 @@ The A/B/C TxF control uses identical fixtures and holds, closes, or omits
 the transacted target handle. Concurrent access is excluded from this
 control. Native Debug and Release build and runtime results are pending.
 [2n.7 verification status](../artifacts/2n.7/v1/summary.md)
+
+## Stage A conflict preservation (2p)
+
+The Stage A path avoids Windows replacement of an existing name. A
+verified incoming copy survives separately, while unresolved conflicts
+retain the previous baseline. The same-content foreign-identity and
+post-flush process-abort tests were cross-built. Native execution is
+pending.
+[Stage A test results](../artifacts/2p/v1/test-results.md)

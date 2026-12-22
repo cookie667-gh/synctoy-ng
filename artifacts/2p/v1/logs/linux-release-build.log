@@ -1,0 +1,15 @@
+[  5%] Building CXX object CMakeFiles/synctoy_core.dir/src/snapshot_store.cpp.o
+[ 10%] Linking CXX static library libsynctoy_core.a
+[ 36%] Built target synctoy_core
+[ 42%] Linking CXX executable synctoy-ng
+[ 47%] Linking CXX executable synctoy-tests
+[ 52%] Linking CXX executable synctoy-execution-journal-tests
+[ 57%] Built target synctoy-tests
+[ 63%] Linking CXX executable synctoy-snapshot-tests
+[ 68%] Built target synctoy-ng
+[ 73%] Linking CXX executable synctoy-sync-preview-tests
+[ 78%] Built target synctoy-execution-journal-tests
+[ 84%] Linking CXX executable synctoy-snapshot-store-tests
+[ 89%] Built target synctoy-snapshot-tests
+[ 94%] Built target synctoy-sync-preview-tests
+[100%] Built target synctoy-snapshot-store-tests

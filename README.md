@@ -87,3 +87,11 @@ The standalone A/B/C control isolates whether an open transacted target
 handle explains Win32 error 5. Static syntax checking completed. Native
 MSVC x64 builds and local NTFS measurements remain pending.
 [2n.7 control and verification status](artifacts/2n.7/v1/summary.md)
+
+## NTFS conflict preservation (2p)
+
+Stage A preserves the approved incoming version in a protected local
+coordinator and leaves the existing NTFS target untouched. The local
+implementation passed Linux tests and cross-built for Windows x64. The
+native acceptance runs remain pending.
+[Stage A status](artifacts/2p/v1/summary.md)
