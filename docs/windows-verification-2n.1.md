@@ -143,3 +143,10 @@ retain the previous baseline. The same-content foreign-identity and
 post-flush process-abort tests were cross-built. Native execution is
 pending.
 [Stage A test results](../artifacts/2p/v1/test-results.md)
+
+## Stage A native verification (2p.1)
+
+The available host is Linux on OverlayFS. Neither the native MSVC
+Debug and Release builds nor the two NTFS acceptance cases have run.
+The source manifest and the expected test log markers are recorded.
+[2p.1 verification environment](../artifacts/2p.1/v1/environment.md)

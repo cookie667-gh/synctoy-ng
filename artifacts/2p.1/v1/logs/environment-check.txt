@@ -1,0 +1,13 @@
+Checked at UTC: 2026-12-23T00:32:43Z
+Cloud kernel and architecture:
+Linux 6.18.64 x86_64 GNU/Linux
+Cloud filesystem:
+overlayfs
+cl.exe: not on PATH
+vswhere.exe: not on PATH
+pwsh: not on PATH
+Local source base: d52241ce57a4e00c50bb7b313af994fdb0bcf6fc
+Working branch and main as observed on GitHub:
+4443f3023459bad4d3368df55edb97a146c4807b	refs/heads/codex/2c1-unc-smb-tests
+83ef7b786a6d89add1fb3583a5e092a9f06ed99c	refs/heads/main
+No native Windows process was started. No native build or test exit codes exist.

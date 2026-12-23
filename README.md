@@ -95,3 +95,7 @@ coordinator and leaves the existing NTFS target untouched. The local
 implementation passed Linux tests and cross-built for Windows x64. The
 native acceptance runs remain pending.
 [Stage A status](artifacts/2p/v1/summary.md)
+
+The separate 2p.1 native verification remains blocked by the lack of
+a reachable Windows/MSVC x64 test host with the Stage A source state.
+[2p.1 verification status](artifacts/2p.1/v1/summary.md)
