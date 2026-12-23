@@ -1,0 +1,11 @@
+# 2p.4 v6 | Koordinator-DACL und Journalbestand
+
+Der native Befund für FILE_ADD_FILE bestätigt die erwartete Sicherheitsablehnung. Das vorhandene Journal stammt aus `replacement_plan()`. Die Fixture startet dort zuerst einen Lauf zur exklusiven Neuanlage, installiert die Datei und veröffentlicht den Snapshot der Generation 1. Der Start dieses ersten Laufs persistiert bereits `EXECUTION.journal`. Die Veröffentlichung hinterlässt darin den abgeschlossenen Lauf. Der Konstruktor der zweiten Session lädt genau diesen Beleg.
+
+Beim zweiten `ExecutionJournalSession::start()` werden Freigabe, Laufzustand und Lauf-ID, Veröffentlichung des Vorgängers, Store-Bindung, Snapshot und Inventarevidenz geprüft. Im Windows-Ersetzungspfad folgt `protect_conflict_directory()` vor Wurzelprüfung und vor `archive_terminal_journal()` und `persist()`. Die DACL-Ablehnung verhindert somit die Archivierung und jede neue Journal-Erstellung für den Ersetzungslauf. Der alte Beleg muss erhalten bleiben. Die Koordinator-Richtlinie der Konfliktsicherung vor alle Journal-Erstellungen zu ziehen wäre eine Änderung des Geltungsbereichs. Sie ist für diesen Fehler weder erforderlich noch angemessen.
+
+`(A;;DC;;;WD)` ist die SDDL-Darstellung von `(A;;0x2;;;WD)`. `DC` kodiert die Maske `0x2`. Auf einem NTFS-Verzeichnis bedeutet dieses Bit `FILE_ADD_FILE`. `FILE_DELETE_CHILD` verwendet `0x40`. Die zurückgelesene Darstellung liefert damit keinen Hinweis auf eine Abweichung der eingestellten Berechtigung. [Microsoft zu ACE-Rechten in SDDL](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-strings) · [Microsoft zu Dateizugriffsrechten](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+
+Der Test baut die Basis unter regulärer ACL auf und setzt den Test-ACE erst für die Ersetzung. Für die drei Negativfälle prüft er die erwartete Exception, den unveränderten terminalen Beleg im Speicher, den bytegleichen Beleg auf der Festplatte und das Ausbleiben einer Archivierung. Die Produktionslogik wurde nicht geändert.
+
+Windows-x64-Debug-Cross-Build des Testziels erfolgreich. Der korrigierte Test wurde auf diesem Linux-Host nicht nativ unter Windows/NTFS ausgeführt. Änderungen bleiben lokal.

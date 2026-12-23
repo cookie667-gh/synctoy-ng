@@ -1,0 +1,50 @@
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -1795,7 +1795,7 @@
+             if (status_error)
+                 std::cerr << " (existence check failed: " << status_error.message() << ')';
+             std::cerr << "\n  expected journal set/file exists: "
+-                      << (expected_error.empty() ? "true/true" : "false/false") << '\n';
++                      << ("true/true (baseline receipt on rejection)") << '\n';
+             report_ntfs_coordinator_dacl(temp.coordinator());
+         };
+ 
+@@ -1803,13 +1803,21 @@
+         std::optional<std::string> rejection_message;
+         try
+         {
+-            set_ntfs_coordinator_dacl(temp.coordinator(), extra_ace);
++            set_ntfs_coordinator_dacl(temp.coordinator(), L"");
+             const auto plan = replacement_plan(temp);
++            if (!extra_ace.empty())
++                set_ntfs_coordinator_dacl(temp.coordinator(), extra_ace);
+             session.emplace(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
+             if (expected_error.empty())
+                 session->start(another_run, plan.approval);
+             else
+             {
++                check(session->journal() && session->journal()->terminal() && session->journal()->run_id() == run,
++                    "replacement fixture lacks its terminal baseline journal");
++                const auto baseline = *session->journal();
++                const auto baseline_bytes = read_fixture_file(temp.journal());
++                const auto archived = temp.coordinator() / ("EXECUTION-41" + std::string(30, '0') + ".journal");
++                check(!fs::exists(archived), "baseline journal was already archived");
+                 const auto error = rejects<ExecutionJournalError>([&]
+                 {
+                     session->start(another_run, plan.approval);
+@@ -1817,10 +1825,11 @@
+                 });
+                 rejection_message = error.what();
+                 check(error.what() == expected_error, "unexpected coordinator exception message");
+-                if (session->journal() || fs::exists(temp.journal()))
+-                {
+-                    check(false, "coordinator wrote a journal despite rejection");
+-                }
++                check(session->journal() && *session->journal() == baseline,
++                    "coordinator changed the in-memory baseline journal despite rejection");
++                check(fs::exists(temp.journal()) && read_fixture_file(temp.journal()) == baseline_bytes,
++                    "coordinator changed the on-disk baseline journal despite rejection");
++                check(!fs::exists(archived), "coordinator archived the baseline journal despite rejection");
+                 return;
+             }
+         }
