@@ -1,0 +1,26 @@
+[  5%] Building CXX object CMakeFiles/synctoy_core.dir/src/execution_hash.cpp.obj
+[ 10%] Building CXX object CMakeFiles/synctoy_core.dir/src/directory_scanner.cpp.obj
+[ 15%] Building CXX object CMakeFiles/synctoy_core.dir/src/execution_journal.cpp.obj
+[ 21%] Building CXX object CMakeFiles/synctoy_core.dir/src/snapshot.cpp.obj
+[ 26%] Building CXX object CMakeFiles/synctoy_core.dir/src/snapshot_store.cpp.obj
+[ 31%] Building CXX object CMakeFiles/synctoy_core.dir/src/sync_preview.cpp.obj
+[ 36%] Linking CXX static library libsynctoy_core.a
+[ 36%] Built target synctoy_core
+[ 47%] Building CXX object CMakeFiles/synctoy-ng.dir/src/main.cpp.obj
+[ 47%] Building CXX object CMakeFiles/synctoy-tests.dir/tests/directory_scanner_tests.cpp.obj
+[ 52%] Linking CXX executable synctoy-tests.exe
+[ 52%] Built target synctoy-tests
+[ 57%] Building CXX object CMakeFiles/synctoy-execution-journal-tests.dir/tests/execution_journal_tests.cpp.obj
+[ 63%] Linking CXX executable synctoy-ng.exe
+[ 63%] Built target synctoy-ng
+[ 68%] Building CXX object CMakeFiles/synctoy-snapshot-tests.dir/tests/snapshot_tests.cpp.obj
+[ 73%] Linking CXX executable synctoy-snapshot-tests.exe
+[ 73%] Built target synctoy-snapshot-tests
+[ 78%] Building CXX object CMakeFiles/synctoy-sync-preview-tests.dir/tests/sync_preview_tests.cpp.obj
+[ 84%] Linking CXX executable synctoy-sync-preview-tests.exe
+[ 84%] Built target synctoy-sync-preview-tests
+[ 89%] Building CXX object CMakeFiles/synctoy-snapshot-store-tests.dir/tests/snapshot_store_tests.cpp.obj
+[ 94%] Linking CXX executable synctoy-execution-journal-tests.exe
+[ 94%] Built target synctoy-execution-journal-tests
+[100%] Linking CXX executable synctoy-snapshot-store-tests.exe
+[100%] Built target synctoy-snapshot-store-tests

@@ -1,0 +1,182 @@
+Internal ctest changing into directory: <verification-run>/Linux-Release
+UpdateCTestConfiguration  from :<verification-run>/Linux-Release/DartConfiguration.tcl
+Parse Config file:<verification-run>/Linux-Release/DartConfiguration.tcl
+UpdateCTestConfiguration  from :<verification-run>/Linux-Release/DartConfiguration.tcl
+Parse Config file:<verification-run>/Linux-Release/DartConfiguration.tcl
+Test project <verification-run>/Linux-Release
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 1
+    Start 1: execution_journal_tests
+
+1: Test command: <verification-run>/Linux-Release/synctoy-execution-journal-tests
+1: Working Directory: <verification-run>/Linux-Release
+1: Test timeout computed to be: 30
+1: PASS: conflict journal format and publication guard
+1: PASS: round trip and transitions
+1: PASS: approval and recovery validation
+1: PASS: corrupt bytes rejected
+1: PASS: directory removal journal integrity
+1: PASS: legacy journals stay active
+1: PASS: v5 journals remain readable
+1: PASS: generation conflict and same-process publication
+1: PASS: execution lock excludes other stores
+1: PASS: interrupted run is visible and blocked
+1: PASS: corrupt on-disk journal stops the session
+1: PASS: live identity, type and content checks
+1: PASS: live parent identity
+1: PASS: publication, durable completion and cancellation
+1: PASS: failed publication blocks new runs
+1: PASS: snapshot must record a completed target
+1: PASS: pinned parent and source substitution
+1: PASS: verified staging in the checked target parent
+1: PASS: stage name collisions preserve the occupant
+1: PASS: partial staging remains recorded and untouched
+1: PASS: complete inventory gates publication
+1: PASS: CLI approval rejects late changes
+1: PASS: atomic exclusive file installation
+1: PASS: replacement retains original byte copy
+1: PASS: legacy Contribute replacements are blocked
+1: PASS: Contribute recovery preserves divergence
+1: PASS: snapshot-only Echo recovery preserves right-only data
+1: PASS: directory ancestry and existing identities
+1: PASS: directory collision and failed snapshot publication
+1: PASS: Linux blocks unsupported directory removal
+1: PASS: cleanup rejects missing, modified and unrelated objects
+1: PASS: cleanup excludes competing sessions
+1: PASS: replacement rejects updated targets and occupied backup
+1: PASS: replacement rechecks a competing writer
+1: PASS: replacement blocks unresolved backup or publication
+1: PASS: installation collision and verified retry
+1: PASS: early destination collision is journaled
+1: PASS: installation rejects parent substitution
+1: PASS: recovery rechecks before writing
+1: PASS: recovery binds baseline contents
+1: PASS: failed snapshot publication preserves installed data
+1: PASS: explicit recovery of ready stage before intent
+1: PASS: completed installation recovered before snapshot
+1: PASS: uncertain publication requires exact reconciliation
+1: PASS: crashes before and after CURRENT
+1: PASS: staging abort retains uncertain artifact
+1: PASS: controlled recovery crash matrix
+1: PASS: replacement crash transitions
+1: PASS: cleanup excludes other processes
+1: PASS: cleanup refuses uncertain publication
+1: PASS: cleanup crash checkpoints
+1: PASS: directory blocks symlink and competing process
+1: PASS: directory crash transitions and recovery
+1: PASS: crashes during a confirmed recovery
+1: PASS: installation abort before and after rename
+1: PASS: Linux installation requires protected parent permissions
+1/7 Test #1: execution_journal_tests ..........   Passed    3.72 sec
+test 2
+    Start 2: directory_scanner_tests
+
+2: Test command: <verification-run>/Linux-Release/synctoy-tests
+2: Working Directory: <verification-run>/Linux-Release
+2: Test timeout computed to be: 1500
+2: PASS: empty directory scan
+2: PASS: missing root directory
+2: PASS: file used as root directory
+2: PASS: file symlink is not followed
+2: PASS: directory symlink is not followed
+2: PASS: directory tree scan
+2: PASS: an unreadable root leaves all paths unknown
+2: PASS: an unreadable child leaves its readable sibling fully inventoried
+2: PASS: a root enumeration error preserves the partial inventory
+2: PASS: an interrupted listing does not prove absence
+2: PASS: metadata failures are local and preserve observations of other entries
+2: PASS: a link in the root path is rejected
+2/7 Test #2: directory_scanner_tests ..........   Passed    0.01 sec
+test 3
+    Start 3: snapshot_tests
+
+3: Test command: <verification-run>/Linux-Release/synctoy-snapshot-tests
+3: Working Directory: <verification-run>/Linux-Release
+3: Test timeout computed to be: 1500
+3: PASS: empty snapshot wire format
+3: PASS: pre-epoch timestamp wire format
+3: PASS: populated snapshot round trip
+3: PASS: pair and generation validation
+3: PASS: CRC, truncation and version
+3: PASS: section structure and bounds
+3: PASS: path and metadata validation
+3: PASS: exact path limits
+3: PASS: non-directory descendants
+3: PASS: shared decoded inventory budget
+3/7 Test #3: snapshot_tests ...................   Passed    0.35 sec
+test 4
+    Start 4: sync_preview_tests
+
+4: Test command: <verification-run>/Linux-Release/synctoy-sync-preview-tests
+4: Working Directory: <verification-run>/Linux-Release
+4: Test timeout computed to be: 1500
+4: PASS: change classification and modes
+4: PASS: concurrent changes
+4: PASS: first run
+4: PASS: scan failures and known siblings
+4: PASS: metadata and type changes
+4: PASS: directory operations and blocked subtrees
+4: PASS: execution capabilities and required parents
+4: PASS: unsafe paths and aliases
+4: PASS: real scans and persisted baseline
+4/7 Test #4: sync_preview_tests ...............   Passed    0.02 sec
+test 5
+    Start 5: preview_cli_tests
+
+5: Test command: /workspace/scratch/work/cmake-tool/cmake/data/bin/cmake "-DCLI=<verification-run>/Linux-Release/synctoy-ng" "-DFIXTURE_TOOL=<verification-run>/Linux-Release/synctoy-sync-preview-tests" "-DTEST_DIR=<verification-run>/Linux-Release" "-P" "<source-checkout>/tests/preview_cli_tests.cmake"
+5: Working Directory: <verification-run>/Linux-Release
+5: Test timeout computed to be: 30
+5/7 Test #5: preview_cli_tests ................   Passed    0.09 sec
+test 6
+    Start 6: sync_cli_tests
+
+6: Test command: /workspace/scratch/work/cmake-tool/cmake/data/bin/cmake "-DCLI=<verification-run>/Linux-Release/synctoy-ng" "-DEXECUTION_FIXTURE=<verification-run>/Linux-Release/synctoy-execution-journal-tests" "-DTEST_DIR=<verification-run>/Linux-Release" "-P" "<source-checkout>/tests/sync_cli_tests.cmake"
+6: Working Directory: <verification-run>/Linux-Release
+6: Test timeout computed to be: 30
+6: CMake Warning (dev) at <source-checkout>/tests/sync_cli_tests.cmake:353 (if):
+6:   Policy CMP0054 is not set: Only interpret if() arguments as variables or
+6:   keywords when unquoted.  Run "cmake --help-policy CMP0054" for policy
+6:   details.  Use the cmake_policy command to set the policy and suppress this
+6:   warning.
+6:
+6:   Quoted variables like "neighbor" will no longer be dereferenced when the
+6:   policy is set to NEW.  Since the policy is not set the OLD behavior will be
+6:   used.
+6: This warning is for project developers.  Use -Wno-dev to suppress it.
+6:
+6/7 Test #6: sync_cli_tests ...................   Passed    1.81 sec
+test 7
+    Start 7: snapshot_store_tests
+
+7: Test command: <verification-run>/Linux-Release/synctoy-snapshot-store-tests
+7: Working Directory: <verification-run>/Linux-Release
+7: Test timeout computed to be: 30
+7: PASS: empty and uninitialized store
+7: PASS: CURRENT selects one generation
+7: PASS: CURRENT validation
+7: PASS: referenced snapshot validation
+7: PASS: publish generation arguments
+7: PASS: publish maximum generation
+7: PASS: publish conflicts
+7: PASS: publish rejects invalid baselines
+7: PASS: publish I/O error translation
+7: PASS: nonregular store objects
+7: PASS: symlink and reparse-point rejection
+7: PASS: Linux first publication and update
+7: PASS: Linux publication with restrictive umask
+7: PASS: Linux concurrent publishers
+7: PASS: Linux publisher SIGKILL recovery
+7: PASS: Linux generation collisions
+7: PASS: Linux publication object checks
+7: PASS: Linux publication phase failures
+7: PASS: Linux publication file write and sync failures
+7/7 Test #7: snapshot_store_tests .............   Passed    0.14 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Total Test time (real) =   6.13 sec

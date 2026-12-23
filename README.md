@@ -109,3 +109,8 @@ The 2p.4 acceptance procedure records the verified source inputs and
 provides a native Windows launcher. Debug, Release and both local NTFS
 acceptance cases still require execution on Windows.
 [2p.4 Windows acceptance](artifacts/2p.4/v1/summary.md)
+
+The 2p.4 v2 report records the native coordinator access failure and
+the local handle-relative correction. Native MSVC builds and both
+NTFS acceptance cases for that correction remain pending.
+[2p.4 v2 verification](artifacts/2p.4/v2/summary.md)

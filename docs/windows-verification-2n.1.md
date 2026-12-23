@@ -166,3 +166,13 @@ both NTFS acceptance cases and the complete local CTest runs are
 pending. The launcher records each case separately and excludes the
 UNC test.
 [2p.4 status](../artifacts/2p.4/v1/summary.md) · [Windows procedure](../artifacts/2p.4/v1/windows-run.md)
+
+## Stage A coordinator security (2p.4 v2)
+
+The reported native Debug build succeeded. Test A stopped at the
+coordinator security open with Win32 access denied. The local
+correction opens the coordinator through its verified parent handle
+and checks its identity before reading the owner and DACL. Both
+configurations cross-built. The native security regression and
+acceptance tests remain pending.
+[2p.4 v2 verification](../artifacts/2p.4/v2/summary.md)
