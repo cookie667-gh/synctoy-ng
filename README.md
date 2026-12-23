@@ -104,3 +104,8 @@ a reachable Windows/MSVC x64 test host with the Stage A source state.
 The 2p.3 report records the restored source baseline, verified patch
 application and fresh build and test results.
 [Stage A integration report](artifacts/2p.3/v1/summary.md)
+
+The 2p.4 acceptance procedure records the verified source inputs and
+provides a native Windows launcher. Debug, Release and both local NTFS
+acceptance cases still require execution on Windows.
+[2p.4 Windows acceptance](artifacts/2p.4/v1/summary.md)

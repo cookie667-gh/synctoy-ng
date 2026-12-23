@@ -157,3 +157,12 @@ The Stage A source is integrated and matches the 2p.1 manifest.
 Fresh Windows x64 cross-builds linked in Debug and Release. Both
 native NTFS acceptance cases remain pending.
 [2p.3 integration and verification](../artifacts/2p.3/v1/summary.md)
+
+## Stage A native acceptance (2p.4)
+
+The integrated source and all 29 manifest entries were verified. The
+2p.4 host was Linux on OverlayFS. Native MSVC Debug and Release builds,
+both NTFS acceptance cases and the complete local CTest runs are
+pending. The launcher records each case separately and excludes the
+UNC test.
+[2p.4 status](../artifacts/2p.4/v1/summary.md) · [Windows procedure](../artifacts/2p.4/v1/windows-run.md)

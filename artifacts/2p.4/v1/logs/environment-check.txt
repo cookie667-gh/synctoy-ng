@@ -1,0 +1,21 @@
+UTC 2026-12-23T14:55:20Z
+
+$ uname -sm
+Linux x86_64
+
+$ stat -f -c %T .
+overlayfs
+
+Programs on PATH
+cl.exe: not on PATH
+vswhere.exe: not on PATH
+pwsh: not on PATH
+cmake: not on PATH
+ctest: not on PATH
+
+GitHub branch tips before publishing the report
+c356623f87a0308386a41e01b1622aa806bc6247	refs/heads/codex/2c1-unc-smb-tests
+83ef7b786a6d89add1fb3583a5e092a9f06ed99c	refs/heads/main
+
+Source tree comparison with integrated commit
+No committed source/build/test differences.
