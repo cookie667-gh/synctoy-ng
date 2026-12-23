@@ -1,0 +1,137 @@
+string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef suffix)
+set(fixture "${TEST_DIR}/preview-cli-${suffix}")
+if(EXISTS "${fixture}")
+    message(FATAL_ERROR "Preview fixture directory already exists: ${fixture}")
+endif()
+file(MAKE_DIRECTORY "${fixture}")
+set(pair_id "aa000000000000000000000000000000")
+set(pair_args "${pair_id}" "left root" "left:stable" "right root" "right:stable")
+
+function(run_cli expected)
+    execute_process(COMMAND "${CLI}" ${ARGN} WORKING_DIRECTORY "${fixture}"
+        RESULT_VARIABLE code OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr ENCODING UTF-8)
+    if(NOT "${code}" STREQUAL "${expected}")
+        message(FATAL_ERROR "Expected exit ${expected}, got ${code}\n${stdout}\n${stderr}")
+    endif()
+    set(output "${stdout}\n${stderr}" PARENT_SCOPE)
+endfunction()
+
+function(expect_text needle)
+    string(FIND "${output}" "${needle}" position)
+    if(position EQUAL -1)
+        message(FATAL_ERROR "Missing text: ${needle}\n${output}")
+    endif()
+endfunction()
+
+function(reject_text needle)
+    string(FIND "${output}" "${needle}" position)
+    if(NOT position EQUAL -1)
+        message(FATAL_ERROR "Unexpected text: ${needle}\n${output}")
+    endif()
+endfunction()
+
+execute_process(COMMAND "${FIXTURE_TOOL}" --cli-fixture WORKING_DIRECTORY "${fixture}"
+    RESULT_VARIABLE fixture_code)
+if(NOT "${fixture_code}" STREQUAL "0")
+    message(FATAL_ERROR "Cannot prepare preview CLI fixture: ${fixture_code}")
+endif()
+file(SHA256 "${fixture}/store/CURRENT" marker_before)
+file(SHA256 "${fixture}/store/snapshot-00000000000000000001.bin" generation_before)
+file(MAKE_DIRECTORY "${fixture}/fresh left" "${fixture}/fresh right" "${fixture}/unpublished store")
+file(WRITE "${fixture}/fresh left/fresh.txt" "new")
+# A generation without CURRENT must not be used, even when its bytes are invalid.
+file(WRITE "${fixture}/unpublished store/snapshot-00000000000000000099.bin" "orphan")
+
+run_cli(0 --help)
+expect_text("synctoy-ng scan <directory>")
+expect_text("synctoy-ng preview")
+
+run_cli(0 scan "fresh left")
+expect_text("fresh.txt")
+expect_text("Scan complete: yes")
+
+run_cli(1 preview invalid store ${pair_args})
+expect_text("Invalid preview arguments")
+run_cli(1 preview echo store "00000000000000000000000000000000" "left root" left "right root" right)
+expect_text("Invalid preview arguments")
+run_cli(1 preview echo store ${pair_id} "left root" left "left root" right)
+expect_text("must be different directories")
+
+foreach(store IN ITEMS "missing store" "unpublished store")
+    run_cli(0 preview echo "${store}" ${pair_id} "fresh left" left "fresh right" right)
+    expect_text("Baseline: first run (no published snapshot)")
+    expect_text("[PROPOSED] Copy file left -> right  \"fresh.txt\"")
+    reject_text("Remove")
+    if(EXISTS "${fixture}/missing store" OR EXISTS "${fixture}/fresh right/fresh.txt"
+       OR EXISTS "${fixture}/unpublished store/CURRENT" OR EXISTS "${fixture}/unpublished store/PUBLISH.lock")
+        message(FATAL_ERROR "Preview modified a first-run fixture")
+    endif()
+endforeach()
+
+if(NOT CMAKE_HOST_WIN32)
+    file(WRITE "${fixture}/fresh left/line\nbreak.txt" "name with a control character")
+    run_cli(3 preview echo "missing store" ${pair_id} "fresh left" left "fresh right" right)
+    expect_text("[BLOCKED] \"line\\x0Abreak.txt\"")
+endif()
+
+run_cli(3 preview echo store ${pair_args})
+expect_text("Baseline: snapshot generation 1")
+expect_text("[CONFLICT] \"conflict.txt\"  left: modified, right: modified (both sides changed)")
+expect_text("[BLOCKED] Remove file from right  \"old.txt\"")
+expect_text("[PROPOSED] Copy file left -> right  \"new left.txt\"")
+expect_text("[NO ACTION] \"new right.txt\"")
+
+run_cli(3 preview synchronize store ${pair_args})
+expect_text("[PROPOSED] Copy file right -> left  \"new right.txt\"")
+expect_text("[BLOCKED] Remove file from right  \"old.txt\"")
+
+run_cli(3 preview contribute store ${pair_args})
+expect_text("[NO ACTION] \"old.txt\"  left: deleted, right: unchanged (Contribute does not propagate deletions)")
+reject_text("[PROPOSED] Remove")
+
+run_cli(2 preview echo store ${pair_id} "left root" left:wrong "right root" right:stable)
+expect_text("Cannot load snapshot baseline")
+expect_text("root binding mismatch")
+reject_text("first run")
+reject_text("[PROPOSED]")
+
+file(MAKE_DIRECTORY "${fixture}/broken store")
+file(WRITE "${fixture}/broken store/CURRENT" "bad marker")
+run_cli(2 preview echo "broken store" ${pair_args})
+expect_text("Cannot load snapshot baseline")
+reject_text("first run")
+reject_text("[PROPOSED]")
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    execute_process(COMMAND id -u OUTPUT_VARIABLE uid OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(uid MATCHES "^[1-9][0-9]*$")
+        file(CHMOD "${fixture}/left root/denied" PERMISSIONS OWNER_WRITE OWNER_EXECUTE)
+        run_cli(3 preview echo store ${pair_args})
+        file(CHMOD "${fixture}/left root/denied" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+        expect_text("[INCOMPLETE] \"denied\" (unobserved entries are unknown)")
+        expect_text("[BLOCKED] \"denied/old.txt\"  left: unknown, right: unchanged")
+        expect_text("[PROPOSED] Copy file left -> right  \"new left.txt\"")
+    endif()
+endif()
+
+file(RENAME "${fixture}/left root" "${fixture}/hidden left")
+run_cli(3 preview echo store ${pair_args})
+expect_text("[UNKNOWN] root scan failed")
+expect_text("[BLOCKED] \"old.txt\"  left: unknown, right: unchanged (scan state is unknown)")
+reject_text("[PROPOSED] Remove")
+file(RENAME "${fixture}/hidden left" "${fixture}/left root")
+
+file(SHA256 "${fixture}/store/CURRENT" marker_after)
+file(SHA256 "${fixture}/store/snapshot-00000000000000000001.bin" generation_after)
+file(READ "${fixture}/right root/old.txt" old_file)
+file(READ "${fixture}/right root/conflict.txt" conflict_file)
+file(GLOB store_files RELATIVE "${fixture}/store" "${fixture}/store/*")
+if(NOT "${marker_before}" STREQUAL "${marker_after}"
+   OR NOT "${generation_before}" STREQUAL "${generation_after}"
+   OR NOT "${store_files}" STREQUAL "CURRENT;PUBLISH.lock;snapshot-00000000000000000001.bin"
+   OR NOT "${old_file}" STREQUAL "0123456789" OR NOT "${conflict_file}" STREQUAL "right changed"
+   OR EXISTS "${fixture}/right root/new left.txt" OR EXISTS "${fixture}/left root/new right.txt")
+    message(FATAL_ERROR "Preview modified the prepared scan roots or published baseline")
+endif()
+
+file(REMOVE_RECURSE "${fixture}")

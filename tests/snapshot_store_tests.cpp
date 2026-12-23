@@ -1,10 +1,23 @@
 #include "synctoy/snapshot_store.h"
 
+#ifdef __linux__
+#include "snapshot_store_test_access.h"
+
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <string_view>
+#include <system_error>
+#include <type_traits>
 #include <utility>
 
 #ifdef _WIN32
@@ -15,8 +28,9 @@
 #include <winioctl.h>
 
 #include <cstring>
-#include <system_error>
+#include <memory>
 #else
+#include <cerrno>
 #include <sys/stat.h>
 #endif
 
@@ -29,6 +43,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 const SyncPair pair{{1, 2, 3}, {u8"/left", u8"left-id"}, {u8"/right", u8"right-id"}};
 constexpr auto first_name = "snapshot-00000000000000000001.bin";
+constexpr auto second_name = "snapshot-00000000000000000002.bin";
 constexpr auto high_name = "snapshot-18446744073709551615.bin";
 
 fs::path create_temp_directory(const fs::path& parent)
@@ -212,6 +227,193 @@ void test_referenced_file_errors()
     expect_error(dir.path, "snapshot generation mismatch");
 }
 
+static_assert(std::is_same_v<PublishResult,
+    std::variant<Published, GenerationConflict, PublicationUncertain>>);
+static_assert(std::is_same_v<decltype(&SnapshotStore::publish),
+    PublishResult (SnapshotStore::*)(const PairSnapshot&, std::optional<std::uint64_t>) const>);
+
+template<class Error, class Action>
+Error expect_publish_error(Action action)
+{
+    try
+    {
+        action();
+    }
+    catch (const Error& error)
+    {
+        return error;
+    }
+    throw std::runtime_error("publish accepted an invalid or unsupported request");
+}
+
+void test_publish_generation_arguments()
+{
+    TempDirectory dir;
+    const auto missing = dir.path / "missing";
+    const SnapshotStore store(missing);
+
+    (void)expect_publish_error<std::invalid_argument>([&]
+    {
+        (void)store.publish({pair, 2, {}, {}}, std::nullopt);
+    });
+    (void)expect_publish_error<std::invalid_argument>([&]
+    {
+        (void)store.publish({pair, 1, {}, {}}, 0);
+    });
+    (void)expect_publish_error<std::invalid_argument>([&]
+    {
+        (void)store.publish({pair, 3, {}, {}}, 1);
+    });
+    (void)expect_publish_error<std::invalid_argument>([&]
+    {
+        (void)store.publish({pair, 0, {}, {}}, std::numeric_limits<std::uint64_t>::max());
+    });
+    auto invalid_pair = pair;
+    invalid_pair.id = {};
+    (void)expect_publish_error<SnapshotFormatError>([&]
+    {
+        (void)store.publish({invalid_pair, 1, {}, {}}, std::nullopt);
+    });
+    require(!fs::exists(missing), "publish created a directory during argument validation");
+}
+
+void test_publish_maximum_generation()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    const PairSnapshot previous{pair, maximum - 1, {}, {}};
+    write_bytes(dir.path / "snapshot-18446744073709551614.bin", serialize_snapshot(previous));
+    write_bytes(dir.path / "CURRENT", marker(previous.generation));
+
+    const PairSnapshot next{pair, maximum, {}, {}};
+#if defined(__linux__) || defined(_WIN32)
+    const auto result = store.publish(next, previous.generation);
+    const auto* published = std::get_if<Published>(&result);
+    require(published && published->generation == maximum && store.load_latest(pair) == next,
+        "valid maximum generation was not published");
+#else
+    const auto error = expect_publish_error<std::system_error>([&]
+    {
+        (void)store.publish(next, previous.generation);
+    });
+    require(error.code() == std::errc::operation_not_supported,
+        "valid maximum generation did not reach the read-only publication boundary");
+    require(store.load_latest(pair) == previous && !fs::exists(dir.path / high_name),
+        "publish wrote the maximum generation");
+#endif
+}
+
+void test_publish_conflicts()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const PairSnapshot next{pair, 2, {}, {}};
+
+    const auto absent = store.publish(next, 1);
+    const auto* absent_conflict = std::get_if<GenerationConflict>(&absent);
+    require(absent_conflict && absent_conflict->actual_generation == std::nullopt,
+        "publish did not report the missing predecessor");
+#if !defined(__linux__) && !defined(_WIN32)
+    const auto first_error = expect_publish_error<std::system_error>([&]
+    {
+        (void)store.publish(first, std::nullopt);
+    });
+    require(first_error.code() == std::errc::operation_not_supported && fs::is_empty(dir.path),
+        "publish did not report unavailable writes for an empty store");
+#endif
+
+    write_bytes(dir.path / first_name, serialize_snapshot(first));
+    write_bytes(dir.path / "CURRENT", marker());
+    const auto present = store.publish(first, std::nullopt);
+    const auto* present_conflict = std::get_if<GenerationConflict>(&present);
+    require(present_conflict && present_conflict->actual_generation == 1,
+        "publish did not report the existing predecessor");
+
+#if !defined(__linux__) && !defined(_WIN32)
+    const auto next_error = expect_publish_error<std::system_error>([&]
+    {
+        (void)store.publish(next, 1);
+    });
+    require(next_error.code() == std::errc::operation_not_supported && store.load_latest(pair) == first,
+        "publish did not preserve the published generation");
+    for (const auto& entry : fs::directory_iterator(dir.path))
+        require(entry.path().filename() == "CURRENT" || entry.path().filename() == first_name,
+            "publish created an unexpected file");
+#endif
+
+    write_bytes(dir.path / second_name, serialize_snapshot(next));
+    write_bytes(dir.path / "CURRENT", marker(next.generation));
+    const auto stale = store.publish(next, first.generation);
+    const auto* stale_conflict = std::get_if<GenerationConflict>(&stale);
+    require(stale_conflict && stale_conflict->actual_generation == next.generation,
+        "publish did not report the newer published generation for a stale predecessor");
+}
+
+void test_publish_rejects_invalid_baseline()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    auto corrupt_current = marker();
+    corrupt_current.back() ^= 1;
+    write_bytes(dir.path / "CURRENT", corrupt_current);
+    const auto marker_error = expect_publish_error<SnapshotFormatError>([&]
+    {
+        (void)store.publish(first, std::nullopt);
+    });
+    require(std::string_view(marker_error.what()).find("CURRENT CRC32C") != std::string_view::npos,
+        "publish did not validate CURRENT before reporting a conflict");
+
+    write_bytes(dir.path / "CURRENT", marker());
+    const auto missing_error = expect_publish_error<SnapshotFormatError>([&]
+    {
+        (void)store.publish(first, std::nullopt);
+    });
+    require(std::string_view(missing_error.what()).find("referenced by CURRENT is missing") != std::string_view::npos,
+        "publish did not validate the referenced snapshot before reporting a conflict");
+
+    auto other_pair = pair;
+    other_pair.right.identity = u8"other-right-id";
+    write_bytes(dir.path / first_name, serialize_snapshot({other_pair, 1, {}, {}}));
+    const auto binding_error = expect_publish_error<SnapshotFormatError>([&]
+    {
+        (void)store.publish(first, std::nullopt);
+    });
+    require(std::string_view(binding_error.what()).find("right root binding mismatch") != std::string_view::npos,
+        "publish did not validate the referenced snapshot's root bindings");
+}
+
+void test_publish_io_error_translation()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const auto current = dir.path / "CURRENT";
+    const PairSnapshot snapshot{pair, 1, {}, {}};
+    write_bytes(dir.path / first_name, serialize_snapshot(snapshot));
+
+#ifdef _WIN32
+    write_bytes(current, marker());
+    const auto handle = CreateFileW(current.c_str(), GENERIC_READ, 0, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(handle != INVALID_HANDLE_VALUE, "cannot exclusively open the CURRENT fixture");
+    const std::unique_ptr<void, decltype(&CloseHandle)> locked_current(handle, &CloseHandle);
+    const std::error_code expected(ERROR_SHARING_VIOLATION, std::system_category());
+#else
+    write_bytes(dir.path / "marker", marker());
+    fs::create_symlink("marker", current);
+    const std::error_code expected(ELOOP, std::generic_category());
+#endif
+
+    const auto error = expect_publish_error<std::system_error>([&]
+    {
+        (void)store.publish(snapshot, std::nullopt);
+    });
+    require(error.code() == expected, "publish did not preserve the original OS error code");
+    expect_error(dir.path, error.what());
+}
+
 void test_nonregular_objects()
 {
     TempDirectory dir;
@@ -282,6 +484,426 @@ void test_links()
     expect_error(dir.path);
 }
 
+#if defined(__linux__) || defined(_WIN32)
+
+Bytes read_bytes(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    input.exceptions(std::ios::badbit | std::ios::failbit);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+void require_no_temporaries(const fs::path& path)
+{
+    for (const auto& entry : fs::directory_iterator(path))
+        require(!entry.path().filename().string().starts_with(".publish-"),
+            "temporary publication file was left behind");
+}
+
+void require_published(const PublishResult& result, std::uint64_t generation)
+{
+    const auto* published = std::get_if<Published>(&result);
+    require(published && published->generation == generation, "publish did not acknowledge the expected generation");
+}
+
+#endif
+
+#ifdef __linux__
+
+void test_linux_publish_first_and_update()
+{
+    TempDirectory dir;
+    const auto root = dir.path / "store";
+    const SnapshotStore store(root);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const PairSnapshot next{pair, 2, {}, {}};
+    const auto missing = expect_publish_error<std::system_error>([&] { (void)store.publish(first, std::nullopt); });
+    require(missing.code() == std::errc::no_such_file_or_directory && !fs::exists(root),
+        "publication did not require a provisioned store directory");
+
+    fs::create_directory(root);
+    require_published(store.publish(first, std::nullopt), 1);
+    require(read_bytes(root / "CURRENT") == marker(), "first marker differs from the independent v1 fixture");
+    require(store.load_latest(pair) == first, "first published snapshot cannot be read");
+    const auto lock = root / "PUBLISH.lock";
+    struct stat original{};
+    require(stat(lock.c_str(), &original) == 0 && S_ISREG(original.st_mode), "missing permanent regular lock file");
+
+    require_published(store.publish(next, 1), 2);
+    require(read_bytes(root / "CURRENT") == marker(2), "updated marker differs from the independent v1 fixture");
+    require(store.load_latest(pair) == next, "updated snapshot cannot be read");
+    require(read_bytes(root / first_name) == serialize_snapshot(first), "first generation was changed");
+    struct stat current{};
+    require(stat(lock.c_str(), &current) == 0 && original.st_dev == current.st_dev && original.st_ino == current.st_ino,
+        "lock file was removed or replaced");
+    require_no_temporaries(root);
+}
+
+void test_linux_publish_restrictive_umask()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const PairSnapshot next{pair, 2, {}, {}};
+    struct RestoreUmask
+    {
+        mode_t previous;
+        ~RestoreUmask() { umask(previous); }
+    } restore{umask(0400)};
+
+    require_published(store.publish(first, std::nullopt), 1);
+    require(store.load_latest(pair) == first, "first publication was unreadable under umask 0400");
+    require_published(store.publish(next, 1), 2);
+    require(store.load_latest(pair) == next, "updated publication was unreadable under umask 0400");
+    for (const auto name : {"PUBLISH.lock", "CURRENT", first_name, second_name})
+    {
+        struct stat info{};
+        require(stat((dir.path / name).c_str(), &info) == 0 && (info.st_mode & 0777) == 0600,
+            "publication file did not have mode 0600 under umask 0400");
+    }
+    require_no_temporaries(dir.path);
+}
+
+using detail::PublishOperation;
+
+// Each child uses its own socket to report the selected operation to the
+// parent. A paused child stays in that operation until resumed or killed.
+struct ChildGate
+{
+    int socket;
+    PublishOperation operation;
+    bool pause;
+};
+
+ChildGate child_gate{};
+
+std::error_code signal_publish_phase(PublishOperation operation) noexcept
+{
+    if (operation != child_gate.operation)
+        return {};
+    const char ready = 'R';
+    if (send(child_gate.socket, &ready, 1, MSG_NOSIGNAL) != 1)
+        _exit(3);
+    if (child_gate.pause)
+    {
+        char resume = 0;
+        if (recv(child_gate.socket, &resume, 1, 0) != 1 || resume != 'G')
+            _exit(3);
+    }
+    return {};
+}
+
+class PublishingChild
+{
+public:
+    PublishingChild(const fs::path& path, PublishOperation operation, bool pause)
+    {
+        int sockets[2];
+        require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0,
+            "could not create publisher control socket");
+        pid_ = fork();
+        if (pid_ == 0)
+        {
+            close(sockets[0]);
+            child_gate = {sockets[1], operation, pause};
+            try
+            {
+                const auto outcome = detail::publish_snapshot(path, {pair, 2, {}, {}}, 1, signal_publish_phase);
+                if (const auto* published = std::get_if<Published>(&outcome); published && published->generation == 2)
+                    _exit(0);
+                if (const auto* conflict = std::get_if<GenerationConflict>(&outcome);
+                    conflict && conflict->actual_generation == 2)
+                    _exit(1);
+                _exit(2);
+            }
+            catch (const std::system_error& error)
+            {
+                if (error.code() == std::errc::file_exists)
+                    _exit(5);
+                std::cerr << "publish child failed: " << error.what() << '\n';
+                _exit(4);
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "publish child failed: " << error.what() << '\n';
+                _exit(4);
+            }
+        }
+        close(sockets[1]);
+        if (pid_ < 0)
+        {
+            close(sockets[0]);
+            throw std::runtime_error("could not fork publisher");
+        }
+        socket_ = sockets[0];
+    }
+
+    PublishingChild(const PublishingChild&) = delete;
+    PublishingChild& operator=(const PublishingChild&) = delete;
+
+    ~PublishingChild()
+    {
+        if (pid_ > 0)
+        {
+            kill(pid_, SIGKILL);
+            (void)reap();
+        }
+        close(socket_);
+    }
+
+    void wait_for_phase() const
+    {
+        pollfd event{socket_, POLLIN, 0};
+        char ready = 0;
+        require(poll(&event, 1, 5000) == 1 && recv(socket_, &ready, 1, 0) == 1 && ready == 'R',
+            "publisher did not reach the expected operation");
+    }
+
+    void resume() const
+    {
+        const char go = 'G';
+        require(send(socket_, &go, 1, MSG_NOSIGNAL) == 1, "could not resume publisher");
+    }
+
+    int exit_code()
+    {
+        const auto status = reap();
+        require(status >= 0 && WIFEXITED(status), "publisher did not exit normally");
+        return WEXITSTATUS(status);
+    }
+
+    void kill_and_wait()
+    {
+        require(kill(pid_, SIGKILL) == 0, "could not kill publisher");
+        const auto status = reap();
+        require(status >= 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+            "publisher did not terminate with SIGKILL");
+    }
+
+private:
+    int reap() noexcept
+    {
+        int status = 0;
+        pid_t waited;
+        do
+        {
+            waited = waitpid(pid_, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        pid_ = -1;
+        return waited > 0 ? status : -1;
+    }
+
+    pid_t pid_;
+    int socket_;
+};
+
+void test_linux_concurrent_publishers()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first_snapshot{pair, 1, {}, {}};
+    require_published(store.publish(first_snapshot, std::nullopt), 1);
+
+    PublishingChild first(dir.path, PublishOperation::replace_current, true);
+    first.wait_for_phase();
+    PublishingChild second(dir.path, PublishOperation::lock_contended, false);
+    second.wait_for_phase(); // The second flock has already reported EWOULDBLOCK.
+    require(store.load_latest(pair) == first_snapshot, "CURRENT changed while the first writer was paused");
+    first.resume();
+    require(first.exit_code() == 0 && second.exit_code() == 1,
+        "contending publishers did not produce first-writer success and second-writer conflict");
+    require(store.load_latest(pair) == PairSnapshot{pair, 2, {}, {}}, "process winner's generation cannot be read");
+    require_no_temporaries(dir.path);
+}
+
+void test_linux_killed_publisher()
+{
+    for (const auto phase : {PublishOperation::replace_current, PublishOperation::sync_current_directory})
+    {
+        TempDirectory dir;
+        const SnapshotStore store(dir.path);
+        const PairSnapshot first{pair, 1, {}, {}};
+        const PairSnapshot next{pair, 2, {}, {}};
+        require_published(store.publish(first, std::nullopt), 1);
+
+        PublishingChild interrupted(dir.path, phase, true);
+        interrupted.wait_for_phase();
+        PublishingChild waiting(dir.path, PublishOperation::lock_contended, false);
+        waiting.wait_for_phase();
+        interrupted.kill_and_wait();
+
+        const bool current_replaced = phase == PublishOperation::sync_current_directory;
+        require(store.load_latest(pair) == (current_replaced ? next : first),
+            "SIGKILL left CURRENT unreadable or pointing to the wrong generation");
+        require(read_bytes(dir.path / second_name) == serialize_snapshot(next), "installed generation was lost after SIGKILL");
+        // The waiting writer must acquire the lock once SIGKILL closes the old descriptor.
+        require(waiting.exit_code() == (current_replaced ? 1 : 5),
+            "waiting publisher did not acquire the lock and observe the expected state");
+        if (current_replaced)
+        {
+            const PairSnapshot third{pair, 3, {}, {}};
+            require_published(store.publish(third, 2), 3);
+            require(store.load_latest(pair) == third, "next generation could not be published after SIGKILL");
+        }
+        else
+        {
+            const auto retry = expect_publish_error<std::system_error>([&] { (void)store.publish(next, 1); });
+            require(retry.code() == std::errc::file_exists, "SIGKILL orphan was reused or overwritten");
+        }
+    }
+}
+
+void test_linux_generation_collision()
+{
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const auto destination = dir.path / first_name;
+    const Bytes existing{1, 2, 3};
+    write_bytes(destination, existing);
+    const auto check_collision = [&]
+    {
+        const auto error = expect_publish_error<std::system_error>([&] { (void)store.publish(first, std::nullopt); });
+        require(error.code() == std::errc::file_exists, "occupied generation did not report file_exists");
+        require(!store.load_latest(pair), "collision published a generation");
+        require_no_temporaries(dir.path);
+    };
+    check_collision();
+    require(read_bytes(destination) == existing, "existing generation was overwritten");
+
+    fs::remove(destination);
+    write_bytes(dir.path / "target", existing);
+    fs::create_symlink("target", destination);
+    check_collision();
+    require(fs::is_symlink(destination) && read_bytes(dir.path / "target") == existing,
+        "generation symlink or its target was changed");
+
+    fs::remove(destination);
+    fs::create_directory(destination);
+    check_collision();
+    require(fs::is_directory(destination), "directory occupying the generation was changed");
+}
+
+void test_linux_publish_rejects_unsafe_objects()
+{
+    TempDirectory dir;
+    const PairSnapshot first{pair, 1, {}, {}};
+    const auto publish_in = [&](const fs::path& path) { (void)SnapshotStore(path).publish(first, std::nullopt); };
+    const auto target = dir.path / "target";
+    fs::create_directory(target);
+    fs::create_directory_symlink("target", dir.path / "alias");
+    (void)expect_publish_error<std::system_error>([&] { publish_in(dir.path / "alias"); });
+    require(fs::is_empty(target), "writer followed a store-directory symlink");
+
+    const auto lock = target / "PUBLISH.lock";
+    fs::create_symlink("other", lock);
+    const auto link_error = expect_publish_error<std::system_error>([&] { publish_in(target); });
+    require(link_error.code() == std::errc::too_many_symbolic_link_levels
+        && !fs::exists(target / "other") && fs::is_symlink(lock), "writer followed or replaced a lock symlink");
+    fs::remove(lock);
+    require(mkfifo(lock.c_str(), 0600) == 0, "could not create a lock FIFO");
+    (void)expect_publish_error<SnapshotFormatError>([&] { publish_in(target); });
+    require(fs::is_fifo(lock), "writer replaced a lock FIFO");
+    fs::remove(lock);
+
+    const auto marker_path = target / "CURRENT";
+    require(mkfifo(marker_path.c_str(), 0600) == 0, "could not create a CURRENT FIFO");
+    (void)expect_publish_error<SnapshotFormatError>([&] { publish_in(target); });
+    require(fs::is_fifo(marker_path) && !fs::exists(target / first_name), "writer changed store with a CURRENT FIFO");
+}
+
+void test_linux_publication_failures()
+{
+    using detail::PublishOperation;
+    for (const auto phase : {PublishOperation::sync_generation_directory, PublishOperation::replace_current,
+                             PublishOperation::sync_current_directory})
+    {
+        TempDirectory dir;
+        const SnapshotStore store(dir.path);
+        const PairSnapshot first{pair, 1, {}, {}};
+        const PairSnapshot next{pair, 2, {}, {}};
+        require_published(store.publish(first, std::nullopt), 1);
+        const auto cause = std::make_error_code(std::errc::io_error);
+        if (phase == PublishOperation::sync_generation_directory)
+        {
+            const auto error = expect_publish_error<std::system_error>([&]
+            {
+                (void)detail::publish_snapshot(dir.path, next, 1, [](PublishOperation operation) noexcept
+                {
+                    return operation == PublishOperation::sync_generation_directory
+                        ? std::make_error_code(std::errc::io_error) : std::error_code{};
+                });
+            });
+            require(error.code() == cause, "directory sync failure before CURRENT did not preserve the error");
+        }
+        else
+        {
+            const auto fail_replace = [](PublishOperation operation) noexcept
+            {
+                return operation == PublishOperation::replace_current
+                    ? std::make_error_code(std::errc::io_error) : std::error_code{};
+            };
+            const auto fail_sync = [](PublishOperation operation) noexcept
+            {
+                return operation == PublishOperation::sync_current_directory
+                    ? std::make_error_code(std::errc::io_error) : std::error_code{};
+            };
+            const auto result = detail::publish_snapshot(dir.path, next, 1,
+                phase == PublishOperation::replace_current ? +fail_replace : +fail_sync);
+            const auto* uncertain = std::get_if<PublicationUncertain>(&result);
+            require(uncertain && uncertain->cause == cause, "marker-phase error was not reported as uncertain");
+        }
+
+        const bool changed = phase == PublishOperation::sync_current_directory;
+        require(read_bytes(dir.path / "CURRENT") == marker(changed ? 2 : 1)
+            && store.load_latest(pair) == (changed ? next : first), "failure changed or rolled back CURRENT unexpectedly");
+        require(read_bytes(dir.path / second_name) == serialize_snapshot(next), "installed generation was removed");
+        require_no_temporaries(dir.path);
+        if (!changed)
+        {
+            const auto retry = expect_publish_error<std::system_error>([&] { (void)store.publish(next, 1); });
+            require(retry.code() == std::errc::file_exists, "orphaned generation was reused");
+        }
+    }
+}
+
+template<PublishOperation phase>
+void check_linux_file_failure()
+{
+    constexpr bool writing = phase == PublishOperation::write_generation || phase == PublishOperation::write_current;
+    constexpr bool installed = phase == PublishOperation::write_current || phase == PublishOperation::sync_current_file;
+    constexpr auto cause = writing ? std::errc::no_space_on_device : std::errc::io_error;
+    TempDirectory dir;
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const PairSnapshot next{pair, 2, {}, {}};
+    require_published(store.publish(first, std::nullopt), 1);
+    const auto error = expect_publish_error<std::system_error>([&]
+    {
+        (void)detail::publish_snapshot(dir.path, next, 1, [](PublishOperation operation) noexcept
+        {
+            return operation == phase ? std::make_error_code(cause) : std::error_code{};
+        });
+    });
+    require(error.code() == cause, "file write or sync failure did not preserve the error code");
+    require(read_bytes(dir.path / "CURRENT") == marker() && store.load_latest(pair) == first,
+        "file write or sync failure changed the published generation");
+    require(fs::exists(dir.path / second_name) == installed,
+        "file write or sync failure left the wrong generation state");
+    if (installed)
+        require(read_bytes(dir.path / second_name) == serialize_snapshot(next), "installed orphan was damaged");
+    require_no_temporaries(dir.path);
+}
+
+void test_linux_publication_file_failures()
+{
+    check_linux_file_failure<PublishOperation::write_generation>();
+    check_linux_file_failure<PublishOperation::sync_generation_file>();
+    check_linux_file_failure<PublishOperation::write_current>();
+    check_linux_file_failure<PublishOperation::sync_current_file>();
+}
+
+#endif
 
 #ifdef _WIN32
 
@@ -449,6 +1071,205 @@ void test_junctions()
     }
 }
 
+using WindowsTestHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+WindowsTestHandle own_windows_handle(HANDLE handle, const char* message)
+{
+    if (!handle || handle == INVALID_HANDLE_VALUE)
+        fixture_error(message, GetLastError());
+    return WindowsTestHandle(handle, &CloseHandle);
+}
+
+void test_windows_publish_with_open_reader()
+{
+    TempDirectory dir;
+    require_ntfs_junctions(dir.path);
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const PairSnapshot next{pair, 2, {}, {}};
+    require_published(store.publish(first, std::nullopt), 1);
+    require(store.load_latest(pair) == first && read_bytes(dir.path / "CURRENT") == marker(),
+        "first NTFS publication is unreadable or has invalid marker bytes");
+    const auto current = dir.path / "CURRENT";
+    const auto reader = own_windows_handle(CreateFileW(current.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr), "cannot open shared marker reader");
+
+    require_published(store.publish(next, 1), 2);
+    require(store.load_latest(pair) == next && read_bytes(current) == marker(2),
+        "new reader did not see the new NTFS publication");
+    Bytes old_marker(40);
+    DWORD count = 0;
+    require(ReadFile(reader.get(), old_marker.data(), static_cast<DWORD>(old_marker.size()), &count, nullptr)
+        && count == old_marker.size() && old_marker == marker(), "open reader lost its old marker");
+    require(read_bytes(dir.path / first_name) == serialize_snapshot(first), "first generation was changed");
+    require_no_temporaries(dir.path);
+}
+
+void test_windows_publish_collision_and_reparse()
+{
+    TempDirectory dir;
+    require_ntfs_junctions(dir.path);
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const auto existing = dir.path / first_name;
+    write_bytes(existing, {1, 2, 3});
+    const auto collision = expect_publish_error<std::system_error>([&] { (void)store.publish(first, std::nullopt); });
+    require(collision.code() == std::errc::file_exists && read_bytes(existing) == Bytes{1, 2, 3}
+        && !store.load_latest(pair), "NTFS generation collision was mishandled");
+    require_no_temporaries(dir.path);
+
+    const auto target = dir.path / "target";
+    fs::create_directory(target);
+    const auto alias = dir.path / "store-junction";
+    Junction junction(alias);
+    junction.point_to(target);
+    bool rejected = false;
+    try
+    {
+        (void)SnapshotStore(alias).publish(first, std::nullopt);
+    }
+    catch (const SnapshotFormatError&)
+    {
+        rejected = true;
+    }
+    catch (const std::system_error& error)
+    {
+        rejected = error.code().value() == ERROR_REPARSE_POINT_ENCOUNTERED;
+    }
+    require(rejected && fs::is_empty(target), "writer used a Junction store root");
+}
+
+void test_windows_publish_marker_refusal()
+{
+    TempDirectory dir;
+    require_ntfs_junctions(dir.path);
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    const PairSnapshot next{pair, 2, {}, {}};
+    require_published(store.publish(first, std::nullopt), 1);
+    const auto current = dir.path / "CURRENT";
+    require(SetFileAttributesW(current.c_str(), FILE_ATTRIBUTE_READONLY) != 0,
+        "cannot set up read-only CURRENT fixture");
+    struct Restore
+    {
+        const fs::path& path;
+        ~Restore() { SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL); }
+    } restore{current};
+
+    const auto result = store.publish(next, 1);
+    const auto* uncertain = std::get_if<PublicationUncertain>(&result);
+    require(uncertain && uncertain->cause && uncertain->cause.category() == std::system_category(),
+        "the failed NTFS marker switch was not reported as uncertain with its Win32 error");
+    require(store.load_latest(pair) == first && read_bytes(dir.path / second_name) == serialize_snapshot(next),
+        "failed NTFS marker switch changed CURRENT or removed the installed generation");
+}
+
+int run_windows_publish_child(std::string_view command, const char* raw_event)
+{
+    try
+    {
+        // The parent passed an inheritable event handle and set the child's cwd to the store.
+        const auto ready = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(std::stoull(raw_event)));
+        if (command == "--hold-publish-lock")
+        {
+            const auto lock = own_windows_handle(CreateFileW(L"PUBLISH.lock", GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr), "cannot open child lock");
+            OVERLAPPED range{};
+            if (!LockFileEx(lock.get(), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range))
+                fixture_error("cannot acquire child lock", GetLastError());
+            require(SetEvent(ready) != 0, "cannot signal lock acquisition");
+            Sleep(INFINITE);
+            return 2;
+        }
+        require(SetEvent(ready) != 0, "cannot signal child publication start");
+        require_published(SnapshotStore(".").publish({pair, 2, {}, {}}, 1), 2);
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "publish child failed: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+class WindowsPublishChild
+{
+public:
+    WindowsPublishChild(const fs::path& root, std::wstring_view command)
+    {
+        SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
+        ready_ = own_windows_handle(CreateEventW(&attributes, TRUE, FALSE, nullptr), "cannot create child event");
+        std::vector<wchar_t> executable(32768);
+        const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        require(length != 0 && length < executable.size(), "cannot resolve publication test executable");
+        std::wstring invocation = L"\"" + std::wstring(executable.data(), length) + L"\" ";
+        invocation += command;
+        invocation += L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(ready_.get()));
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(executable.data(), invocation.data(), nullptr, nullptr, TRUE, 0,
+                            nullptr, root.c_str(), &startup, &process))
+            fixture_error("cannot start publication test child", GetLastError());
+        CloseHandle(process.hThread);
+        process_.reset(process.hProcess);
+    }
+
+    ~WindowsPublishChild()
+    {
+        if (WaitForSingleObject(process_.get(), 0) == WAIT_TIMEOUT)
+        {
+            TerminateProcess(process_.get(), 3);
+            WaitForSingleObject(process_.get(), 5000);
+        }
+    }
+
+    void wait_ready() const
+    {
+        const HANDLE handles[]{ready_.get(), process_.get()};
+        require(WaitForMultipleObjects(2, handles, FALSE, 5000) == WAIT_OBJECT_0,
+            "publication child failed to reach its starting point");
+    }
+
+    bool waiting() const { return WaitForSingleObject(process_.get(), 200) == WAIT_TIMEOUT; }
+
+    void terminate() const
+    {
+        require(TerminateProcess(process_.get(), 3) != 0, "cannot terminate lock holder");
+        require(exit_code() == 3, "lock holder did not terminate");
+    }
+
+    DWORD exit_code() const
+    {
+        DWORD status = 0;
+        require(WaitForSingleObject(process_.get(), 5000) == WAIT_OBJECT_0
+            && GetExitCodeProcess(process_.get(), &status), "publication child did not exit");
+        return status;
+    }
+
+private:
+    WindowsTestHandle ready_{nullptr, &CloseHandle};
+    WindowsTestHandle process_{nullptr, &CloseHandle};
+};
+
+void test_windows_publish_process_abort()
+{
+    TempDirectory dir;
+    require_ntfs_junctions(dir.path);
+    const SnapshotStore store(dir.path);
+    const PairSnapshot first{pair, 1, {}, {}};
+    require_published(store.publish(first, std::nullopt), 1);
+
+    WindowsPublishChild holder(dir.path, L"--hold-publish-lock");
+    holder.wait_ready();
+    WindowsPublishChild writer(dir.path, L"--publish-after-lock");
+    writer.wait_ready();
+    require(writer.waiting() && store.load_latest(pair) == first, "writer bypassed the held Windows lock");
+    holder.terminate();
+    require(writer.exit_code() == 0 && store.load_latest(pair) == PairSnapshot{pair, 2, {}, {}},
+        "Windows lock was not released after process termination");
+    require(fs::is_regular_file(dir.path / "PUBLISH.lock"), "Windows publication removed the persistent lock");
+}
 
 std::optional<fs::path> unc_test_root()
 {
@@ -562,6 +1383,9 @@ int main(int argc, char* argv[])
 #ifdef _WIN32
         if (argc == 2 && std::string_view(argv[1]) == "--unc")
             return run_unc_test();
+        if (argc == 3 && (std::string_view(argv[1]) == "--hold-publish-lock"
+                         || std::string_view(argv[1]) == "--publish-after-lock"))
+            return run_windows_publish_child(argv[1], argv[2]);
 #endif
         std::cerr << "Unknown snapshot store test argument: " << argv[1] << '\n';
         return 1;
@@ -572,10 +1396,29 @@ int main(int argc, char* argv[])
         {"CURRENT selects one generation", test_current_selects_generation},
         {"CURRENT validation", test_invalid_current},
         {"referenced snapshot validation", test_referenced_file_errors},
+        {"publish generation arguments", test_publish_generation_arguments},
+        {"publish maximum generation", test_publish_maximum_generation},
+        {"publish conflicts", test_publish_conflicts},
+        {"publish rejects invalid baselines", test_publish_rejects_invalid_baseline},
+        {"publish I/O error translation", test_publish_io_error_translation},
         {"nonregular store objects", test_nonregular_objects},
         {"symlink and reparse-point rejection", test_links},
+#ifdef __linux__
+        {"Linux first publication and update", test_linux_publish_first_and_update},
+        {"Linux publication with restrictive umask", test_linux_publish_restrictive_umask},
+        {"Linux concurrent publishers", test_linux_concurrent_publishers},
+        {"Linux publisher SIGKILL recovery", test_linux_killed_publisher},
+        {"Linux generation collisions", test_linux_generation_collision},
+        {"Linux publication object checks", test_linux_publish_rejects_unsafe_objects},
+        {"Linux publication phase failures", test_linux_publication_failures},
+        {"Linux publication file write and sync failures", test_linux_publication_file_failures},
+#endif
 #ifdef _WIN32
         {"NTFS Junction rejection", test_junctions},
+        {"NTFS publication with open marker reader", test_windows_publish_with_open_reader},
+        {"NTFS publication collisions and Junction rejection", test_windows_publish_collision_and_reparse},
+        {"NTFS refused marker switch", test_windows_publish_marker_refusal},
+        {"NTFS publication lock release after process termination", test_windows_publish_process_abort},
 #endif
     };
     bool success = true;

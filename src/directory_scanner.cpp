@@ -3,6 +3,8 @@
 #include "directory_scanner_test_access.h"
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
 #include <utility>
 
 #ifdef _WIN32
@@ -31,6 +33,104 @@ bool is_opaque(EntryType type)
 {
     return type == EntryType::symlink || type == EntryType::reparse_point;
 }
+
+#ifdef _WIN32
+template<class Clock>
+auto from_unix_seconds(std::chrono::sys_seconds time)
+{
+    if constexpr (requires { Clock::from_sys(time); })
+        return Clock::from_sys(time);
+    else
+    {
+        using UtcClock = typename decltype(Clock::to_utc(std::chrono::file_time<std::chrono::seconds>{}))::clock;
+        return Clock::from_utc(UtcClock::from_sys(time));
+    }
+}
+
+std::optional<fs::file_time_type> windows_file_time(std::int64_t ticks)
+{
+    using namespace std::chrono;
+    using Duration = fs::file_time_type::duration;
+    using Clock = fs::file_time_type::clock;
+    if (ticks < 0)
+        return {};
+    constexpr auto ticks_per_second = 10'000'000;
+    constexpr auto unix_epoch = 11'644'473'600ll;
+    auto whole = from_unix_seconds<Clock>(sys_seconds{seconds{ticks / ticks_per_second - unix_epoch}})
+        .time_since_epoch();
+    auto fraction = nanoseconds{ticks % ticks_per_second * 100};
+    // Keep the whole-second conversion inside the destination clock's range.
+    // Round toward zero in that clock before applying a negative fraction.
+    if (whole < seconds::zero() && fraction != nanoseconds::zero())
+    {
+        whole += seconds{1};
+        fraction -= seconds{1};
+    }
+    if (whole < ceil<seconds>(Duration::min()) || whole > floor<seconds>(Duration::max()))
+        return {};
+    const auto base = duration_cast<Duration>(whole);
+    const auto delta = duration_cast<Duration>(fraction);
+    if (delta != fraction || (delta > Duration::zero() && base > Duration::max() - delta)
+        || (delta < Duration::zero() && base < Duration::min() - delta))
+        return {};
+    return fs::file_time_type{base + delta};
+}
+
+struct WindowsScanMetadata
+{
+    std::optional<std::uintmax_t> size;
+    std::optional<fs::file_time_type> modified;
+    std::error_code size_error;
+    std::error_code time_error;
+};
+
+WindowsScanMetadata read_windows_metadata(const fs::path& path, EntryType type)
+{
+    // NTFS enumeration data can contain stale size and last-write metadata.
+    // Query the opened entry, and do not follow a substituted reparse point.
+    HANDLE raw = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const auto io_error = []
+    {
+        return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    };
+    if (raw == INVALID_HANDLE_VALUE)
+    {
+        const auto error = io_error();
+        return {{}, {}, error, error};
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> handle(raw, CloseHandle);
+    FILE_BASIC_INFO info{};
+    if (!GetFileInformationByHandleEx(handle.get(), FileBasicInfo, &info, sizeof(info)))
+    {
+        const auto error = io_error();
+        return {{}, {}, error, error};
+    }
+    const auto directory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || directory != (type == EntryType::directory) || GetFileType(handle.get()) != FILE_TYPE_DISK)
+    {
+        const auto error = std::make_error_code(std::errc::io_error);
+        return {{}, {}, error, error};
+    }
+    WindowsScanMetadata result;
+    if (type == EntryType::regular_file)
+    {
+        FILE_STANDARD_INFO standard{};
+        if (!GetFileInformationByHandleEx(handle.get(), FileStandardInfo, &standard, sizeof(standard)))
+            result.size_error = io_error();
+        else if (standard.EndOfFile.QuadPart < 0)
+            result.size_error = std::make_error_code(std::errc::value_too_large);
+        else
+            result.size = static_cast<std::uintmax_t>(standard.EndOfFile.QuadPart);
+    }
+    result.modified = windows_file_time(info.LastWriteTime.QuadPart);
+    if (!result.modified)
+        result.time_error = std::make_error_code(std::errc::value_too_large);
+    return result;
+}
+#endif
 
 EntryType inspect_path(const fs::path& path, std::error_code& ec)
 {
@@ -241,11 +341,28 @@ ScanResult detail::scan_directory(const fs::path& root, ScanFault fault)
             else
             {
                 FileEntry entry{relative_path, type, {}, {}};
+#ifdef _WIN32
+                std::optional<WindowsScanMetadata> metadata;
+                const auto read_metadata = [&]() -> const WindowsScanMetadata&
+                {
+                    if (!metadata)
+                        metadata = read_windows_metadata(entry_path, type);
+                    return *metadata;
+                };
+#endif
                 if (type == EntryType::regular_file)
                 {
                     ec = inject_error(ScanOperation::read_file_size, relative_path);
                     if (!ec)
+#ifdef _WIN32
+                    {
+                        const auto& value = read_metadata();
+                        entry.size = value.size;
+                        ec = value.size_error;
+                    }
+#else
                         entry.size = iterator->file_size(ec);
+#endif
                     if (ec)
                     {
                         entry.size.reset();
@@ -263,7 +380,15 @@ ScanResult detail::scan_directory(const fs::path& root, ScanFault fault)
                 {
                     ec = inject_error(ScanOperation::read_last_write_time, relative_path);
                     if (!ec)
+#ifdef _WIN32
+                    {
+                        const auto& value = read_metadata();
+                        entry.last_write_time = value.modified;
+                        ec = value.time_error;
+                    }
+#else
                         entry.last_write_time = iterator->last_write_time(ec);
+#endif
                     if (ec)
                     {
                         entry.last_write_time.reset();

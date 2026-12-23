@@ -1,6 +1,7 @@
 #include "synctoy/snapshot.h"
 
 #include "snapshot_binary.h"
+#include "snapshot_path.h"
 
 #include <algorithm>
 #include <concepts>
@@ -291,17 +292,7 @@ EntryType decode_type(std::uint8_t tag)
 void validate_entry(const SnapshotEntry& entry, const SnapshotEntry* previous)
 {
     const auto& path = entry.relative_path;
-    if (path.empty() || path.size() > max_components)
-        throw SnapshotFormatError("invalid path component count");
-
-    auto bytes = path.size() - 1;
-    for (const auto& component : path)
-    {
-        validate_path_component(component);
-        bytes += component.size();
-    }
-    if (bytes > max_path_bytes)
-        throw SnapshotFormatError("relative path is too long");
+    detail::validate_snapshot_path(path);
     if (previous)
     {
         const auto& preceding_path = previous->relative_path;
@@ -473,6 +464,20 @@ Inventory read_section(Reader& reader, std::uint8_t side, const RootBinding& exp
 }
 
 } // namespace
+
+void detail::validate_snapshot_path(std::span<const std::u8string> path)
+{
+    if (path.empty() || path.size() > max_components)
+        throw SnapshotFormatError("invalid path component count");
+    auto bytes = path.size() - 1;
+    for (const auto& component : path)
+    {
+        validate_path_component(component);
+        bytes += component.size();
+    }
+    if (bytes > max_path_bytes)
+        throw SnapshotFormatError("relative path is too long");
+}
 
 std::vector<std::uint8_t> serialize_snapshot(const PairSnapshot& snapshot)
 {
