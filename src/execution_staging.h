@@ -20,4 +20,12 @@ struct ExecutionStaging
                                   InstallationFault fault = nullptr);
 };
 
+// Test hook runs after data has been verified and flushed and before the
+// ready receipt, so a process exit leaves a journaled object to reconcile.
+struct ConflictStaging
+{
+    static std::u8string name(const ExecutionRunId& run);
+    static void preserve(ExecutionJournalSession& session, void (*flushed)() noexcept = nullptr);
+};
+
 } // namespace synctoy::detail

@@ -1,6 +1,7 @@
 #include "synctoy/execution_journal.h"
 
 #include "execution_journal_limits.h"
+#include "execution_staging.h"
 #include "snapshot_binary.h"
 #include "snapshot_path.h"
 
@@ -16,7 +17,12 @@ namespace
 {
 
 constexpr std::array<std::uint8_t, 8> magic{'S', 'T', 'N', 'G', 'E', 'X', 'E', 'C'};
-constexpr std::uint32_t version = 9;
+constexpr std::uint32_t legacy_version = 9;
+constexpr std::uint32_t version = 10;
+constexpr std::array conflict_reasons{ConflictReason::replacement_unavailable, ConflictReason::foreign_identity,
+    ConflictReason::modified, ConflictReason::missing, ConflictReason::inaccessible, ConflictReason::ambiguous};
+constexpr std::array conflict_states{ConflictCopyState::reserved, ConflictCopyState::created,
+    ConflictCopyState::stage_ready, ConflictCopyState::secured, ConflictCopyState::failed};
 constexpr std::size_t max_binding_bytes = 4096;
 constexpr std::size_t max_components = 256;
 constexpr std::size_t max_component_bytes = 1024;
@@ -518,6 +524,8 @@ ExecutionJournal::ExecutionJournal(ExecutionRunId run_id, ExecutionApproval appr
 void ExecutionJournal::reserve_staging(std::size_t operation, RelativePath path, ObjectIdentity parent,
     std::optional<ExecutionDigest> target_namespace, bool backup)
 {
+    if (conflict_)
+        invalid("a conflict-only action cannot stage in a sync root");
     if (state_ != ExecutionRunState::active || operation >= progress_.size() || operation != next_
         || progress_[operation].progress != OperationProgress::planned)
         invalid("staging cannot be reserved for this operation");
@@ -579,6 +587,8 @@ void ExecutionJournal::finish_staging(std::size_t operation, bool ready, bool co
 
 void ExecutionJournal::begin(std::size_t operation, RecoveryInfo recovery)
 {
+    if (conflict_)
+        invalid("a conflict-only action cannot install a file");
     if (state_ != ExecutionRunState::active || operation >= progress_.size() || operation != next_
         || progress_[operation].progress != OperationProgress::planned)
         invalid("operation cannot begin out of order or more than once");
@@ -739,6 +749,8 @@ void ExecutionJournal::commit_publication()
 
 void ExecutionJournal::cancel_unstarted()
 {
+    if (conflict_)
+        invalid("a conflict copy requires manual resolution");
     const auto* stage = !progress_.empty() && progress_.front().staging ? &*progress_.front().staging : nullptr;
     if (state_ != ExecutionRunState::active || recovery_attempts_ || next_ != 0
         || (!progress_.empty() && (progress_.front().progress != OperationProgress::planned
@@ -801,11 +813,107 @@ void ExecutionJournal::record_cleanup(std::size_t target, CleanupProgress progre
     cleanup_[target] = progress;
 }
 
+std::u8string detail::ConflictStaging::name(const ExecutionRunId& run)
+{
+    constexpr std::u8string_view hex = u8"0123456789abcdef";
+    std::u8string result = u8".synctoy-conflict-";
+    for (const auto byte : run)
+    {
+        result.push_back(hex[byte >> 4]);
+        result.push_back(hex[byte & 0x0f]);
+    }
+    return result;
+}
+
+std::string_view conflict_reason_name(ConflictReason reason)
+{
+    switch (reason)
+    {
+    case ConflictReason::replacement_unavailable: return "identity-bound replacement unavailable";
+    case ConflictReason::foreign_identity: return "foreign target identity";
+    case ConflictReason::modified: return "approved target content changed";
+    case ConflictReason::missing: return "approved target is missing";
+    case ConflictReason::inaccessible: return "target is locked or unreadable";
+    case ConflictReason::ambiguous: return "ambiguous target identity or path";
+    }
+    invalid("invalid conflict reason");
+}
+
+void ExecutionJournal::validate_conflict(const ConflictCopy& record) const
+{
+    if (state_ != ExecutionRunState::active || progress_.size() != 1 || next_ != 0
+        || progress_.front() != JournalOperation{} || expected_inventory_
+        || approval_.operations().front().kind != ExecutionOperation::replace_file
+        || !approval_.binding().previous_snapshot_digest
+        || approval_.binding().store.backend != IdentityBackend::windows_ntfs)
+        invalid("conflict preservation requires an NTFS conflict-only run");
+    validate_identity(record.parent);
+    validate_path({record.name});
+    if (record.parent.backend != IdentityBackend::windows_ntfs
+        || record.name != detail::ConflictStaging::name(run_id_))
+        invalid("invalid conflict copy location");
+    const auto& operation = approval_.operations().front();
+    const auto& original = std::get<ExpectedPresent>(operation.destination.observation).identity;
+    const auto& source = std::get<ExpectedPresent>(operation.source.observation).identity;
+    if (record.observed)
+        require_volume(*record.observed, original);
+    if ((record.target_error && *record.target_error == 0) || (record.copy_error && *record.copy_error == 0)
+        || std::ranges::find(conflict_states, record.state) == conflict_states.end())
+        invalid("invalid conflict status or platform error");
+    if ((record.reason == ConflictReason::foreign_identity && (!record.observed || record.observed == original))
+        || (record.reason == ConflictReason::missing && record.observed)
+        || ((record.reason == ConflictReason::modified || record.reason == ConflictReason::replacement_unavailable)
+            && record.observed != original))
+        invalid("invalid observed conflict identity");
+    (void)conflict_reason_name(record.reason);
+    if (record.object)
+    {
+        require_volume(*record.object, record.parent);
+        if (record.object == source || record.object == original || record.object == record.observed)
+            invalid("conflict copy aliases an approved or observed file");
+    }
+    const bool ready = record.state == ConflictCopyState::stage_ready || record.state == ConflictCopyState::secured;
+    if ((record.state == ConflictCopyState::reserved && record.object)
+        || ((record.state == ConflictCopyState::created || ready) && !record.object)
+        || (record.copy_error && record.state != ConflictCopyState::failed)
+        || (record.recovered && record.state != ConflictCopyState::secured))
+        invalid("invalid conflict copy state");
+}
+
+void ExecutionJournal::record_conflict(ConflictCopy next)
+{
+    validate_conflict(next);
+    if (!conflict_)
+    {
+        if (next.state != ConflictCopyState::reserved)
+            invalid("conflict copy requires an initial reservation");
+    }
+    else
+    {
+        auto expected = *conflict_;
+        const auto previous = expected.state;
+        expected.state = next.state;
+        expected.copy_error = next.copy_error;
+        expected.recovered = next.recovered;
+        if (next.state == ConflictCopyState::created)
+            expected.object = next.object;
+        const bool transition =
+            (previous == ConflictCopyState::reserved
+                && (next.state == ConflictCopyState::created || next.state == ConflictCopyState::failed))
+            || (previous == ConflictCopyState::created
+                && (next.state == ConflictCopyState::stage_ready || next.state == ConflictCopyState::failed))
+            || (previous == ConflictCopyState::stage_ready && next.state == ConflictCopyState::secured);
+        if (!transition || expected != next)
+            invalid("invalid conflict copy transition");
+    }
+    conflict_ = std::move(next);
+}
+
 std::vector<std::uint8_t> serialize_execution_journal(const ExecutionJournal& journal)
 {
     Writer out;
     out.bytes(magic);
-    out.number(version);
+    out.number(journal.conflict() ? version : legacy_version);
     out.bytes(journal.run_id());
     const auto& binding = journal.approval().binding();
     out.bytes(binding.pair.id);
@@ -910,6 +1018,22 @@ std::vector<std::uint8_t> serialize_execution_journal(const ExecutionJournal& jo
     out.number(static_cast<std::uint32_t>(journal.cleanup_progress().size()));
     for (const auto progress : journal.cleanup_progress())
         tag(out, progress, cleanup_states);
+    if (const auto& saved = journal.conflict())
+    {
+        write_identity(out, saved->parent);
+        write_path(out, {saved->name});
+        tag(out, saved->reason, conflict_reasons);
+        tag(out, saved->state, conflict_states);
+        for (const auto* identity : {&saved->observed, &saved->object})
+        {
+            out.number<std::uint8_t>(identity->has_value());
+            if (*identity)
+                write_identity(out, **identity);
+        }
+        out.number(saved->target_error.value_or(0));
+        out.number(saved->copy_error.value_or(0));
+        out.number<std::uint8_t>(saved->recovered);
+    }
     return out.finish();
 }
 
@@ -1097,6 +1221,24 @@ ExecutionJournal deserialize_execution_journal(std::span<const std::uint8_t> byt
                 journal.cleanup_.push_back(status);
             }
         }
+    }
+    if (stored_version >= 10)
+    {
+        const auto parent = read_identity(in);
+        auto path = read_path(in);
+        if (path.size() != 1)
+            invalid("conflict copy requires a single path component");
+        const auto reason = tag(in, conflict_reasons);
+        const auto state = tag(in, conflict_states);
+        const auto observed = in.flag() ? std::optional{read_identity(in)} : std::nullopt;
+        const auto object = in.flag() ? std::optional{read_identity(in)} : std::nullopt;
+        const auto target_error = in.number<std::uint32_t>();
+        const auto copy_error = in.number<std::uint32_t>();
+        ConflictCopy record{parent, std::move(path.front()), reason, observed,
+            target_error ? std::optional{target_error} : std::nullopt, state, object,
+            copy_error ? std::optional{copy_error} : std::nullopt, in.flag()};
+        journal.validate_conflict(record);
+        journal.conflict_ = std::move(record);
     }
     if (!in.empty())
         invalid("execution journal contains unexpected trailing data");

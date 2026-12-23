@@ -27,6 +27,7 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <aclapi.h>
 #include <sddl.h>
 #include <winternl.h>
 #else
@@ -2381,6 +2382,151 @@ struct ExecutionJournalSession::Impl
         return roots;
     }
 
+#ifdef _WIN32
+    std::vector<Handle> protect_conflict_directory() const
+    {
+        auto guards = open_store_chain(coordinator_path, DirectorySharing::deny_rename);
+        if (guards.empty() || !same_live_object(guards.back(), coordinator))
+            throw ExecutionJournalError("conflict coordinator no longer matches the execution directory");
+        check_local_ntfs(guards.back());
+        const Handle security_handle(ReOpenFile(guards.back().get(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+        if (!security_handle)
+            windows_error("cannot read conflict coordinator security");
+        if (!same_live_object(security_handle, coordinator))
+            throw ExecutionJournalError("conflict coordinator identity changed");
+
+        PSID owner_sid = nullptr;
+        PACL acl = nullptr;
+        PSECURITY_DESCRIPTOR raw = nullptr;
+        const auto error = GetSecurityInfo(security_handle.get(), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sid, nullptr, &acl, nullptr, &raw);
+        const std::unique_ptr<void, decltype(&LocalFree)> security(raw, LocalFree);
+        if (error != ERROR_SUCCESS)
+            windows_error("cannot inspect conflict coordinator access control", error);
+
+        HANDLE raw_token = nullptr;
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_token))
+        {
+            if (GetLastError() != ERROR_NO_TOKEN || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token))
+                windows_error("cannot identify the conflict coordinator owner");
+        }
+        const Handle token_handle(raw_token);
+        alignas(TOKEN_USER) std::array<std::byte, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
+        DWORD size = 0;
+        if (!GetTokenInformation(token_handle.get(), TokenUser, user.data(), static_cast<DWORD>(user.size()), &size))
+            windows_error("cannot inspect current user identity");
+        TOKEN_USER token_user{};
+        std::memcpy(&token_user, user.data(), sizeof(token_user));
+        if (!acl || !owner_sid || !EqualSid(owner_sid, token_user.User.Sid))
+            throw ExecutionJournalError("conflict coordinator must be owned and protected by the current user");
+
+        // A directory grant can remove a file independently of its private DACL.
+        constexpr ACCESS_MASK mutating = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
+            | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE;
+        for (DWORD i = 0; i < acl->AceCount; ++i)
+        {
+            void* entry = nullptr;
+            if (!GetAce(acl, i, &entry))
+                windows_error("cannot inspect conflict coordinator access entry");
+            const auto* header = static_cast<const ACE_HEADER*>(entry);
+            if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE)
+                continue;
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+                throw ExecutionJournalError("unsupported conflict coordinator access entry");
+            auto* grant = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+            auto* sid = &grant->SidStart;
+            if ((grant->Mask & mutating) && !EqualSid(sid, owner_sid)
+                && !IsWellKnownSid(sid, WinLocalSystemSid) && !IsWellKnownSid(sid, WinBuiltinAdministratorsSid)
+                && !IsWellKnownSid(sid, WinCreatorOwnerRightsSid))
+                throw ExecutionJournalError("conflict coordinator grants mutation to another principal");
+        }
+        return guards;
+    }
+
+    ConflictCopy observe_replacement_target(const Handle& root) const
+    {
+        const auto& operation = current->approval().operations().front();
+        const auto& expected = std::get<ExpectedPresent>(operation.destination.observation);
+        ConflictCopy record{directory_identity(coordinator), detail::ConflictStaging::name(current->run_id()),
+            ConflictReason::ambiguous, {}, {}};
+        try
+        {
+            std::vector<Handle> parents;
+            const auto& parent = open_live_parent(root, operation.path, parents);
+            if (directory_identity(parent) != expected_parent(operation.destination.parent, *current)
+                || parents.size() != operation.destination_ancestry.size())
+                return record;
+            for (std::size_t depth = 0; depth < parents.size(); ++depth)
+                if (directory_identity(parents[depth]) != expected_parent(operation.destination_ancestry[depth], *current))
+                    return record;
+            const fs::path leaf(operation.path.back());
+            const auto object = open_live_object(parent, leaf);
+            if (!object)
+                record.reason = ConflictReason::missing;
+            else if (live_type(object) == EntryType::regular_file)
+            {
+                require_root_volume(root, object);
+                record.observed = directory_identity(object);
+                if (record.observed != expected.identity)
+                    record.reason = ConflictReason::foreign_identity;
+                else
+                {
+                    const auto data = open_live_data(parent, leaf, object);
+                    const bool unchanged = file_size(data) == expected.content->size
+                        && hash_live_data(data, expected.content->size) == *expected.content;
+                    const auto named = open_live_object(parent, leaf);
+                    if (named && same_live_object(named, object) && live_type(named) == EntryType::regular_file)
+                        record.reason = unchanged ? ConflictReason::replacement_unavailable : ConflictReason::modified;
+                }
+            }
+        }
+        catch (const std::system_error& error)
+        {
+            record.target_error = static_cast<std::uint32_t>(error.code().value());
+            // Reparse points or invalid paths must remain ambiguous.
+            if (*record.target_error == ERROR_ACCESS_DENIED || *record.target_error == ERROR_SHARING_VIOLATION
+                || *record.target_error == ERROR_LOCK_VIOLATION || *record.target_error == ERROR_READ_FAULT)
+                record.reason = ConflictReason::inaccessible;
+        }
+        catch (const ExecutionJournalError&) {}
+        catch (const SnapshotFormatError&) {}
+        return record;
+    }
+
+    void save_conflict(ConflictCopy record)
+    {
+        auto updated = std::make_unique<ExecutionJournal>(*current);
+        updated->record_conflict(std::move(record));
+        persist(std::move(updated));
+    }
+
+    const ExpectedFileContent& conflict_content() const
+    {
+        return *std::get<ExpectedPresent>(current->approval().operations().front().source.observation).content;
+    }
+
+    Handle verify_conflict_copy(const Handle& parent, bool writable) const
+    {
+        const auto& record = *current->conflict();
+        if (record.parent != directory_identity(parent) || !record.object
+            || (record.state != ConflictCopyState::created && record.state != ConflictCopyState::stage_ready
+                && record.state != ConflictCopyState::secured))
+            throw ExecutionJournalError("conflict copy lacks a verified creation identity");
+        DWORD error;
+        auto file = open_windows_relative(parent, fs::path(record.name),
+            GENERIC_READ | (writable ? GENERIC_WRITE : 0), FILE_SHARE_READ, nt_open_existing, error);
+        if (!file)
+            windows_error("cannot reopen conflict copy for identity and content verification", error);
+        check_handle(file, false);
+        require_single_file_link(file);
+        require_plain_ntfs_data(file);
+        if (directory_identity(file) != *record.object || hash_live_data(file, conflict_content().size) != conflict_content())
+            throw ExecutionJournalError("conflict copy has unexpected identity or content");
+        return file;
+    }
+#endif
+
     std::unique_ptr<PreparedExecutionOperation::Impl> prepare(std::size_t index,
         const JournalOperation* completed = nullptr, bool verify_source = true) const
     {
@@ -2654,6 +2800,10 @@ struct ExecutionJournalSession::Impl
         const auto staging = *current->progress()[index].staging;
         const auto& approved = current->approval().operations()[index];
         const bool replace = approved.kind == ExecutionOperation::replace_file;
+#ifdef _WIN32
+        if (replace)
+            throw ExecutionJournalError("NTFS replacement is blocked; preserve the approved source as a conflict copy");
+#endif
         const bool directory = approved.kind == ExecutionOperation::create_directory;
         const fs::path final_name(approved.path.back());
         const fs::path stage_name(staging.path.back());
@@ -2679,21 +2829,7 @@ struct ExecutionJournalSession::Impl
                 verify_backup(pinned);
             }
 #ifdef _WIN32
-            // Deny competing writers and DELETE opens against the approved target.
-            // FileRenameInformationEx with POSIX semantics is required to replace
-            // the name while this handle remains open.
-            Handle destination_guard;
-            if (replace)
-            {
-                destination_guard = Handle(ReOpenFile(pinned.destination.object.get(), GENERIC_READ,
-                    FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT));
-                if (!destination_guard)
-                    windows_error("cannot exclude competing access to the replacement destination");
-                check_handle(destination_guard, false);
-                if (!same_live_object(destination_guard, pinned.destination.object))
-                    throw ExecutionJournalError("replacement destination changed while acquiring the guard");
-            }
-            const auto rename_handle = replace || directory ? Handle{} : pin_windows_stage(pinned.staged);
+            const auto rename_handle = directory ? Handle{} : pin_windows_stage(pinned.staged);
 #endif
             if (fault)
             {
@@ -2722,15 +2858,15 @@ struct ExecutionJournalSession::Impl
             if (!replace && !directory)
                 pinned.staged = Handle{};
             attempt_started = true;
-            const auto error = windows_rename(replace || directory ? pinned.staged : rename_handle,
-                parent, final_name.native(), replace);
+            const auto error = windows_rename(directory ? pinned.staged : rename_handle,
+                parent, final_name.native(), false);
             if (windows_name_collision(error))
                 throw ExecutionNameCollision("an object occupies the installation destination");
             if (error != ERROR_SUCCESS)
-                windows_error(replace ? "cannot atomically replace approved file" : "cannot install approved file without replacement", error);
+                windows_error("cannot install approved file without replacement", error);
             // The verification reader denies write sharing. Release the staging
             // writer only after the rename has consumed its name.
-            if (replace || directory)
+            if (directory)
                 pinned.staged = Handle{};
 #else
             attempt_started = true;
@@ -3070,6 +3206,23 @@ void ExecutionJournalSession::start(ExecutionRunId run_id, ExecutionApproval app
         throw ExecutionJournalError("snapshot baseline contents changed after approval");
     if (!binding.approved_inventory)
         throw ExecutionJournalError("approval has no complete initial inventory evidence");
+#ifdef _WIN32
+    if (std::ranges::any_of(approval.operations(), [](const auto& operation)
+            { return operation.kind == ExecutionOperation::replace_file; }))
+    {
+        if (approval.operations().size() != 1 || !binding.previous_snapshot_digest)
+            throw ExecutionJournalError("NTFS conflict preservation requires a single replacement and an exact snapshot baseline");
+        const auto guards = impl_->protect_conflict_directory();
+        (void)impl_->verify_roots(binding);
+        auto conflict_binding = binding;
+        // An artifact-only approval cannot lead to a proposed new inventory.
+        conflict_binding.approved_inventory.reset();
+        auto conflict_approval = ExecutionApproval(std::move(conflict_binding), {approval.operations().front()});
+        impl_->archive_terminal_journal();
+        impl_->persist(std::make_unique<ExecutionJournal>(run_id, std::move(conflict_approval)));
+        return;
+    }
+#endif
     auto trees = capture_inventories(impl_->verify_roots(binding));
     if (inventory_fingerprint(binding, trees) != *binding.approved_inventory)
         throw ExecutionJournalError("initial inventories differ from the execution approval");
@@ -3100,11 +3253,112 @@ void ExecutionJournalSession::verify_operation(std::size_t operation) const
     (void)prepare_operation(operation);
 }
 
+void detail::ConflictStaging::preserve(ExecutionJournalSession& session, void (*flushed)() noexcept)
+{
+#ifdef _WIN32
+    auto& owner = *session.impl_;
+    owner.require_active();
+    if (owner.current->approval().operations().size() != 1 || owner.current->expected_inventory()
+        || owner.current->conflict()
+        || owner.current->approval().operations().front().kind != ExecutionOperation::replace_file)
+        throw ExecutionJournalError("no unstarted NTFS conflict-only action");
+    const auto& operation = owner.current->approval().operations().front();
+    const auto guards = owner.protect_conflict_directory();
+    const auto roots = owner.verify_roots(owner.current->approval().binding());
+    const auto& parent = guards.back();
+    auto record = owner.observe_replacement_target(roots[target_index(operation)].handle);
+    owner.save_conflict(record);
+    Handle stage;
+    const auto failed = [&](std::optional<std::uint32_t> error)
+    {
+        record.state = ConflictCopyState::failed;
+        record.copy_error = error;
+        owner.save_conflict(record);
+    };
+    VerifiedPath source;
+    try
+    {
+        source = verify_live_condition(roots[1 - target_index(operation)].handle,
+            operation.path, operation.source, *owner.current);
+        require_single_file_link(source.object);
+        require_plain_ntfs_data(source.data);
+        stage = create_execution_stage(parent, fs::path(record.name), true);
+    }
+    catch (const std::system_error& error) { failed(static_cast<std::uint32_t>(error.code().value())); throw; }
+    catch (const std::exception&) { failed({}); throw; }
+
+    record.object = directory_identity(stage);
+    record.state = ConflictCopyState::created;
+    owner.save_conflict(record);
+    try
+    {
+        require_single_file_link(stage);
+        write_execution_stage(parent, source.data, stage, owner.conflict_content(), nullptr, false);
+        require_plain_ntfs_data(stage);
+        const auto named = open_live_object(parent, fs::path(record.name));
+        if (!named || !same_live_object(named, stage))
+            throw ExecutionJournalError("conflict name changed during staging");
+    }
+    catch (const std::system_error& error) { failed(static_cast<std::uint32_t>(error.code().value())); throw; }
+    catch (const std::exception&) { failed({}); throw; }
+    if (flushed)
+        flushed();
+    record.state = ConflictCopyState::stage_ready;
+    owner.save_conflict(record);
+    record.state = ConflictCopyState::secured;
+    owner.save_conflict(record);
+#else
+    (void)session;
+    (void)flushed;
+    throw ExecutionJournalError("conflict preservation requires local Windows NTFS");
+#endif
+}
+
+void ExecutionJournalSession::preserve_replacement_conflict()
+{
+    detail::ConflictStaging::preserve(*this);
+}
+
+void ExecutionJournalSession::confirm_conflict_copy(const ExecutionRecoveryAssessment& confirmed)
+{
+#ifdef _WIN32
+    impl_->require_reconcilable(confirmed.run_id);
+    const auto actual = assess_recovery();
+    if (actual != confirmed || actual.disposition != RecoveryDisposition::confirm_conflict_copy)
+        throw ExecutionJournalError("conflict recovery is no longer available with the approved evidence");
+    const auto guards = impl_->protect_conflict_directory();
+    auto record = *impl_->current->conflict();
+    const auto file = impl_->verify_conflict_copy(guards.back(), record.state == ConflictCopyState::created);
+    auto started = std::make_unique<ExecutionJournal>(*impl_->current);
+    started->record_recovery_attempt();
+    impl_->persist(std::move(started));
+    if (record.state == ConflictCopyState::created)
+    {
+        if (!FlushFileBuffers(file.get()))
+            windows_error("cannot confirm durable conflict copy data");
+        record.state = ConflictCopyState::stage_ready;
+        impl_->save_conflict(record);
+    }
+    record.state = ConflictCopyState::secured;
+    record.recovered = true;
+    impl_->save_conflict(record);
+#else
+    (void)confirmed;
+    throw ExecutionJournalError("conflict recovery requires local Windows NTFS");
+#endif
+}
+
 RecoveryArtifact detail::ExecutionStaging::prepare(ExecutionJournalSession& session,
     PreparedExecutionOperation& operation, StagingFault fault, bool backup)
 {
     auto& owner = *session.impl_;
     owner.require_active();
+#ifdef _WIN32
+    if (!owner.current->expected_inventory()
+        && owner.current->approval().operations().front().kind == ExecutionOperation::replace_file)
+        throw ExecutionJournalError("conflict-only runs cannot stage inside a sync root");
+#endif
+
     if (!operation.impl_ || operation.impl_->session.lock() != owner.token || operation.impl_->run != owner.current->run_id())
         throw ExecutionJournalError("prepared staging belongs to a different session or run");
     auto& pinned = *operation.impl_;
@@ -3215,6 +3469,10 @@ ObjectIdentity detail::ExecutionStaging::install(ExecutionJournalSession& sessio
     if (!installs_object(approved.kind))
         throw ExecutionJournalError("unsupported installation operation");
     const bool replace = approved.kind == ExecutionOperation::replace_file;
+#ifdef _WIN32
+    if (replace)
+        throw ExecutionJournalError("NTFS replacement is blocked; use conflict preservation without preparing the target");
+#endif
     const auto guards = owner.protect_namespace(pinned);
     if (!pinned.staged)
         (void)prepare(session, operation);
@@ -3435,6 +3693,10 @@ ObjectIdentity ExecutionJournalSession::recover_creation(ExecutionRunId run_id, 
 ObjectIdentity ExecutionJournalSession::recover_replacement(ExecutionRunId run_id, std::size_t index,
     RecoveryOperationState expected)
 {
+#ifdef _WIN32
+    throw ExecutionJournalError("legacy NTFS replacement cannot be replayed");
+#endif
+
     impl_->require_reconcilable(run_id);
     require_executable_approval(impl_->current->approval());
     const auto record = impl_->current->progress()[index];
@@ -3808,10 +4070,34 @@ ExecutionRecoveryAssessment ExecutionJournalSession::assess_recovery() const
         const auto snapshot = load_current_snapshot(impl_->store, binding.pair);
         assessment.current_generation = snapshot ? std::optional{snapshot->generation} : std::nullopt;
         assessment.current_read = true;
+        require_executable_approval(journal->approval());
+#ifdef _WIN32
+        if (const auto& conflict = journal->conflict())
+        {
+            auto& report = assessment.operations.front();
+            report = {RecoveryOperationState::conflict_copy, std::string(conflict_reason_name(conflict->reason))};
+            if (assessment.current_generation != binding.previous_generation || !snapshot || !binding.previous_snapshot_digest
+                || detail::execution_sha256(serialize_snapshot(*snapshot)) != *binding.previous_snapshot_digest)
+                throw ExecutionJournalError("conflict recovery cannot confirm the approved snapshot baseline");
+            if (conflict->state == ConflictCopyState::failed)
+                throw ExecutionJournalError("conflict copy failed; keep all evidence for manual inspection");
+            const auto guards = impl_->protect_conflict_directory();
+            (void)impl_->verify_conflict_copy(guards.back(), false);
+            if (conflict->state == ConflictCopyState::secured)
+                assessment.reason = "verified conflict copy is secured; manual resolution is required";
+            else
+                assessment.disposition = RecoveryDisposition::confirm_conflict_copy;
+            return assessment;
+        }
+        for (std::size_t i = 0; i < operations.size(); ++i)
+            if (operations[i].kind == ExecutionOperation::replace_file
+                && progress[i].progress != OperationProgress::completed)
+                throw ExecutionJournalError("unfinished NTFS replacement cannot be replayed; inspect and preserve existing artifacts");
+#endif
+
 
         const auto state = journal->state();
         const bool active = state == ExecutionRunState::active;
-        require_executable_approval(journal->approval());
         if (!binding.approved_inventory || !journal->expected_inventory()
             || binding.previous_generation == std::numeric_limits<std::uint64_t>::max())
             throw ExecutionJournalError("recovery requires complete approval for executable operations");
@@ -4057,6 +4343,8 @@ PublishResult ExecutionJournalSession::resume_recovery(const ExecutionRecoveryAs
     const auto checked = assess_recovery();
     if (checked.disposition == RecoveryDisposition::blocked)
         throw ExecutionJournalError(checked.reason);
+    if (checked.disposition == RecoveryDisposition::confirm_conflict_copy)
+        throw ExecutionJournalError("conflict recovery cannot publish a snapshot");
     if (checked != confirmed)
         throw ExecutionJournalError("recovery assessment changed; inspect it again before confirming");
 
@@ -4117,6 +4405,7 @@ PublishResult ExecutionJournalSession::resume_recovery(const ExecutionRecoveryAs
                     (void)install_new_file(operation);
                 break;
             }
+            case RecoveryOperationState::conflict_copy:
             case RecoveryOperationState::uncertain:
                 throw ExecutionJournalError("operation is not eligible for recovery");
             }
@@ -4343,6 +4632,15 @@ RecoveryArtifact detail::ExecutionStaging::prepare(ExecutionJournalSession&, Pre
     throw ExecutionJournalError("local execution staging is unavailable on this platform");
 }
 
+void detail::ConflictStaging::preserve(ExecutionJournalSession&, void (*)() noexcept)
+{
+    throw ExecutionJournalError("conflict preservation requires local Windows NTFS");
+}
+void ExecutionJournalSession::preserve_replacement_conflict() { detail::ConflictStaging::preserve(*this); }
+void ExecutionJournalSession::confirm_conflict_copy(const ExecutionRecoveryAssessment&)
+{
+    throw ExecutionJournalError("conflict recovery requires local Windows NTFS");
+}
 struct PreparedExecutionOperation::Impl {};
 PreparedExecutionOperation::PreparedExecutionOperation(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 PreparedExecutionOperation::~PreparedExecutionOperation() = default;

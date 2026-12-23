@@ -309,7 +309,18 @@ void print_installation(const ApprovalBinding& binding, const ApprovedOperation&
 
 int execute_installations(const fs::path& coordinator, const fs::path& store, const detail::InstallationApproval& plan)
 {
-    const auto& approval = plan.approval;
+    std::optional<ExecutionApproval> conflict_approval;
+#ifdef _WIN32
+    const auto candidates = plan.approval.operations();
+    const auto first = std::ranges::find(candidates, ExecutionOperation::replace_file, &ApprovedOperation::kind);
+    if (first != candidates.end())
+    {
+        conflict_approval.emplace(plan.approval.binding(), std::vector{*first});
+        std::cout << "\nNTFS replacement is blocked. This run preserves one conflicting source version. "
+                     "All other proposed operations remain pending.\n";
+    }
+#endif
+    const auto& approval = conflict_approval ? *conflict_approval : plan.approval;
     const auto operations = approval.operations();
     if (operations.empty())
         std::cout << "\nApproved scope if confirmed: publish the verified inventories as a new baseline.\n";
@@ -326,11 +337,14 @@ int execute_installations(const fs::path& coordinator, const fs::path& store, co
             std::cout << '\n';
             continue;
         }
-        std::cout << (operation.kind == ExecutionOperation::replace_file ? "  [REPLACE] " : "  [CREATE] ");
+        std::cout << (conflict_approval ? "  [CONFLICT COPY] "
+            : operation.kind == ExecutionOperation::replace_file ? "  [REPLACE] " : "  [CREATE] ");
         print_installation(approval.binding(), operation);
         const auto& source = std::get<ExpectedPresent>(operation.source.observation);
         std::cout << " (" << source.content->size << " bytes";
-        if (const auto* previous = std::get_if<ExpectedPresent>(&operation.destination.observation))
+        if (conflict_approval)
+            std::cout << "; save source in execution coordinator; leave destination untouched";
+        else if (const auto* previous = std::get_if<ExpectedPresent>(&operation.destination.observation))
             std::cout << "; retain backup of " << previous->content->size << " bytes";
         std::cout << ")\n";
     }
@@ -359,6 +373,16 @@ int execute_installations(const fs::path& coordinator, const fs::path& store, co
     session.start(run, approval);
     try
     {
+        if (conflict_approval)
+        {
+            session.preserve_replacement_conflict();
+            const auto& saved = *session.journal()->conflict();
+            std::cout << "Conflict copy secured: ";
+            print_path(std::cout, fs::absolute(coordinator) / fs::path(saved.name), true);
+            std::cout << "\nReason: " << conflict_reason_name(saved.reason)
+                      << ". Destination and snapshot unchanged. Manual resolution is required.\n";
+            return 5;
+        }
         for (std::size_t i = 0; i < operations.size(); ++i)
         {
             const auto kind = operations[i].kind;
@@ -500,6 +524,7 @@ const char* recovery_state_name(RecoveryOperationState state)
     case RecoveryOperationState::installed: return "INSTALLATION VERIFIED";
     case RecoveryOperationState::completed: return "COMPLETED";
     case RecoveryOperationState::uncertain: return "UNCERTAIN";
+    case RecoveryOperationState::conflict_copy: return "CONFLICT COPY";
     }
     return "UNKNOWN";
 }
@@ -565,15 +590,27 @@ int run_recovery(const fs::path& store, const fs::path& coordinator, bool resume
                 std::cout << "Unsupported journal operation";
             std::cout << "\n   " << report.reason << '\n';
         }
+        if (const auto& conflict = journal->conflict())
+        {
+            std::cout << "Conflict artifact: ";
+            print_path(std::cout, fs::absolute(coordinator) / fs::path(conflict->name), true);
+            std::cout << "\nReason: " << conflict_reason_name(conflict->reason) << '\n';
+            if (conflict->target_error)
+                std::cout << "Target Win32 error: " << *conflict->target_error << '\n';
+            if (conflict->copy_error)
+                std::cout << "Copy Win32 error: " << *conflict->copy_error << '\n';
+        }
         if (assessment.disposition == RecoveryDisposition::blocked)
         {
             std::cerr << "Recovery blocked: " << assessment.reason << "\nThe open journal continues to block new runs.\n";
             return 5;
         }
 
-        std::cout << (assessment.disposition == RecoveryDisposition::confirm_publication
-            ? "Eligible to confirm the publication already visible in CURRENT.\n"
-            : "Eligible to continue the listed run and publish after full verification.\n");
+        std::cout << (assessment.disposition == RecoveryDisposition::confirm_conflict_copy
+            ? "Eligible to confirm the conflict copy. The destination and snapshot will remain unchanged.\n"
+            : assessment.disposition == RecoveryDisposition::confirm_publication
+                ? "Eligible to confirm the publication already visible in CURRENT.\n"
+                : "Eligible to continue the listed run and publish after full verification.\n");
         if (!resume)
             return 0;
 
@@ -587,6 +624,12 @@ int run_recovery(const fs::path& store, const fs::path& coordinator, bool resume
             return 4;
         }
 
+        if (assessment.disposition == RecoveryDisposition::confirm_conflict_copy)
+        {
+            session.confirm_conflict_copy(assessment);
+            std::cout << "Conflict copy verified and secured. Manual resolution remains required.\n";
+            return 5;
+        }
         std::cout << "Rechecking the approved recovery and recording the attempt...\n" << std::flush;
         const auto result = session.resume_recovery(assessment);
         if (const auto* published = std::get_if<Published>(&result))

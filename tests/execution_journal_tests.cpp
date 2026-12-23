@@ -103,6 +103,49 @@ void repair_crc(std::vector<std::uint8_t>& bytes)
     }
 }
 
+void test_conflict_record_round_trip()
+{
+    auto context = binding(fake_identity(10, IdentityBackend::windows_ntfs), 1);
+    context.previous_snapshot_digest = ExecutionDigest{0x34};
+    auto operation = file(context);
+    operation.kind = ExecutionOperation::replace_file;
+    const auto original = object_on(context.right_root, 41);
+    operation.destination.observation = ExpectedPresent{original, EntryType::regular_file, content};
+    ExecutionJournal journal(run, ExecutionApproval(context, {operation}));
+    const auto legacy = serialize_execution_journal(journal);
+    check(legacy[8] == 9 && deserialize_execution_journal(legacy) == journal,
+        "ordinary journals must remain readable in version 9");
+
+    const auto foreign = object_on(context.right_root, 42);
+    ConflictCopy copy{object_on(context.store, 51), detail::ConflictStaging::name(run),
+        ConflictReason::foreign_identity, foreign, {}};
+    journal.record_conflict(copy);
+    const auto round_trip = [&]
+    {
+        const auto bytes = serialize_execution_journal(journal);
+        check(bytes[8] == 10 && deserialize_execution_journal(bytes) == journal,
+            "version 10 lost conflict evidence");
+    };
+    round_trip();
+    rejects<ExecutionJournalError>([&] { journal.prepare_publication({}); });
+    rejects<ExecutionJournalError>([&] { journal.cancel_unstarted(); });
+    rejects<ExecutionJournalError>([&] { journal.begin(0, {}); });
+    copy.state = ConflictCopyState::created;
+    copy.object = original;
+    rejects<ExecutionJournalError>([&] { journal.record_conflict(copy); });
+    copy.object = object_on(context.store, 52);
+    journal.record_conflict(copy);
+    round_trip();
+    copy.state = ConflictCopyState::stage_ready;
+    journal.record_conflict(copy);
+    round_trip();
+    copy.state = ConflictCopyState::secured;
+    copy.recovered = true;
+    journal.record_conflict(copy);
+    round_trip();
+    check(!journal.operations_completed() && !journal.terminal(), "a saved copy is not a resolved synchronization");
+}
+
 void test_round_trip()
 {
     const auto context = binding();
@@ -1500,8 +1543,10 @@ void test_contribute_refuses_legacy_replacement_recovery()
     {
         ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
         session.start(another_run, plan.approval);
+#ifndef _WIN32
         auto operation = session.prepare_operation(0);
         (void)detail::ExecutionStaging::prepare(session, operation);
+#endif
     }
     const auto old = read_fixture_file(temp.journal());
     std::vector<std::uint8_t> bytes(old.begin(), old.end());
@@ -1716,85 +1761,71 @@ void test_ntfs_rename_share_modes()
     }
 }
 
-void test_ntfs_production_replacement_refusal_and_recovery()
+void test_ntfs_conflict_preserves_foreign_identity()
 {
     Fixture temp;
-    const SnapshotStore store(temp.store());
     const auto plan = replacement_plan(temp);
+    const SnapshotStore store(temp.store());
     const auto baseline = store.load_latest(temp.sync_pair());
     const auto marker = read_fixture_file(temp.store() / "CURRENT");
-    const auto target = temp.right_root() / "note";
     const auto original = inspect_execution_object(temp.right_root(), {u8"note"});
-    fs::path backup, stage;
-    std::string failed_journal;
+    Fixture::write(temp.staging() / "foreign", "abc");
+    const auto prepared_foreign = inspect_execution_object(temp.staging(), {u8"foreign"});
+    check(prepared_foreign.identity != original.identity && prepared_foreign.content == original.content,
+        "fixture requires an independently created byte-identical object");
+
+    std::wstring executable(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    check(length && length < executable.size(), "cannot locate the fixture executable");
+    executable.resize(length);
+    auto command = L"\"" + executable + L"\" --conflict-foreign-target";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+        nullptr, temp.right_root().c_str(), &startup, &process), "cannot start the independent target writer");
+    const NtfsTestHandle child(process.hProcess, CloseHandle);
+    const NtfsTestHandle thread(process.hThread, CloseHandle);
+    if (WaitForSingleObject(child.get(), 5000) != WAIT_OBJECT_0)
+    {
+        TerminateProcess(child.get(), 1);
+        throw std::runtime_error("competing target fixture timed out");
+    }
+    DWORD code{};
+    check(GetExitCodeProcess(child.get(), &code) && code == 0, "competing target fixture failed");
+
+    const auto foreign = inspect_execution_object(temp.right_root(), {u8"note"});
+    check(foreign == prepared_foreign, "foreign object did not reach the approved target name");
     {
         ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
         session.start(another_run, plan.approval);
-        {
-            auto prepared = session.prepare_operation(0);
-            try
-            {
-                (void)session.replace_file(prepared);
-                throw std::runtime_error("replacement succeeded despite the deny-DELETE target guard");
-            }
-            catch (const std::system_error& error)
-            {
-                const auto code = error.code();
-                if (code != std::error_code(ERROR_SHARING_VIOLATION, std::system_category()))
-                    throw std::runtime_error(std::string("expected Win32 ERROR_SHARING_VIOLATION (32), got ")
-                        + code.category().name() + ':' + std::to_string(code.value()) + " from " + error.what());
-                if (!std::string_view(error.what()).starts_with("cannot atomically replace approved file:"))
-                    throw std::runtime_error(std::string("expected 'cannot atomically replace approved file:' prefix, got: ")
-                        + error.what());
-            }
-        }
-        const auto progress = session.journal()->progress().front();
-        check(session.recovery_required() && !session.journal()->terminal()
-            && progress.progress == OperationProgress::begun && !progress.result
-            && progress.installation && progress.installation->events ==
-                std::vector{InstallationEvent::intent, InstallationEvent::uncertain}
-            && progress.backup && progress.backup->progress == StagingProgress::ready
-            && progress.staging && progress.staging->progress == StagingProgress::ready,
-            "refused rename did not retain the durable recovery intent and artifacts");
-        backup = replacement_backup(temp, *session.journal());
-        stage = temp.right_root() / fs::path(progress.staging->path.back());
-        failed_journal = read_fixture_file(temp.journal());
+        session.preserve_replacement_conflict();
+        const auto& saved = session.journal()->conflict();
+        check(saved && saved->state == ConflictCopyState::secured
+            && saved->reason == ConflictReason::foreign_identity && saved->observed == foreign.identity
+            && !session.journal()->operations_completed() && !session.journal()->progress().front().staging,
+            "foreign target identity or durable copy was not recorded");
+        const auto copy = inspect_execution_object(temp.coordinator(), {saved->name});
+        const auto source = std::get<ExpectedPresent>(plan.approval.operations().front().source.observation);
+        check(copy.identity == saved->object && copy.content == source.content
+            && read_fixture_file(temp.coordinator() / fs::path(saved->name)) == "new approved bytes",
+            "conflict copy differs from the verified source");
+        rejects<ExecutionJournalError>([&] { (void)session.verify_result(); });
     }
-    const auto require_retained_state = [&]
-    {
-        check(read_fixture_file(backup) == "abc" && read_fixture_file(stage) == "new approved bytes"
-            && baseline && baseline->generation == 1 && store.load_latest(temp.sync_pair()) == baseline
-            && read_fixture_file(temp.store() / "CURRENT") == marker
-            && !fs::exists(temp.store() / "snapshot-00000000000000000002.bin"),
-            "refused replacement or rejected recovery altered backup, stage or snapshot");
-    };
-    require_retained_state();
-    check(inspect_execution_object(temp.right_root(), {u8"note"}) == original
-        && read_fixture_file(target) == "abc", "refused production rename altered the original");
-
-    ExecutionJournalSession recovery(temp.coordinator(), temp.store(), ExecutionSessionMode::recovery_only);
-    const auto approved = recovery.assess_recovery();
-    check(approved.disposition == RecoveryDisposition::resume && approved.operations.size() == 1
-        && approved.operations.front().state == RecoveryOperationState::staged,
-        "untouched original and verified artifacts were not recoverable after reopening");
-    const auto saved_original = temp.staging() / "original";
-    fs::rename(target, saved_original);
-    Fixture::write(target, "abc");
-    const auto foreign = inspect_execution_object(temp.right_root(), {u8"note"});
-    check(foreign.identity != original.identity && foreign.content == original.content,
-        "fixture did not substitute a different object with the original content");
-    check(recovery.assess_recovery().disposition == RecoveryDisposition::blocked,
-        "recovery accepted a foreign target with matching bytes");
-    rejects<ExecutionJournalError>([&] { (void)recovery.resume_recovery(approved); });
-    check(inspect_execution_object(temp.right_root(), {u8"note"}) == foreign
-        && read_fixture_file(target) == "abc" && read_fixture_file(saved_original) == "abc"
-        && read_fixture_file(temp.journal()) == failed_journal,
-        "stale recovery authorization altered a foreign file or the journal");
-    require_retained_state();
+    ExecutionJournalSession reopened(temp.coordinator(), temp.store(), ExecutionSessionMode::recovery_only);
+    check(reopened.assess_recovery().disposition == RecoveryDisposition::blocked
+        && reopened.journal()->conflict()->state == ConflictCopyState::secured
+        && inspect_execution_object(temp.right_root(), {u8"note"}) == foreign
+        && inspect_execution_object(temp.staging(), {u8"original"}) == original
+        && read_fixture_file(temp.store() / "CURRENT") == marker
+        && store.load_latest(temp.sync_pair()) == baseline
+        && !fs::exists(temp.store() / "snapshot-00000000000000000002.bin"),
+        "conflict preservation changed the target, original, or baseline");
 }
+
 #endif
 
-void test_replacement_retains_backup()
+[[maybe_unused]] void test_replacement_retains_backup()
 {
     Fixture temp;
     const auto plan = replacement_plan(temp);
@@ -1815,7 +1846,7 @@ void test_replacement_retains_backup()
         "publication removed the replacement backup");
 }
 
-void test_replacement_blocks_changed_target_and_backup_collision()
+[[maybe_unused]] void test_replacement_blocks_changed_target_and_backup_collision()
 {
     for (const bool collide : {false, true})
     {
@@ -1846,7 +1877,7 @@ void test_replacement_blocks_changed_target_and_backup_collision()
     }
 }
 
-void test_replacement_blocks_missing_changed_backup_and_failed_publication()
+[[maybe_unused]] void test_replacement_blocks_missing_changed_backup_and_failed_publication()
 {
     for (int failure = 0; failure < 3; ++failure)
     {
@@ -2002,25 +2033,19 @@ void test_replacement_rechecks_competing_writer()
     const auto plan = replacement_plan(temp);
     ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
     session.start(another_run, plan.approval);
-    auto operation = session.prepare_operation(0);
-
 #ifdef _WIN32
     const auto path = temp.right_root() / "note";
-    const auto writer = CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    check(writer != INVALID_HANDLE_VALUE, "cannot open test competing DELETE handle");
-    try
     {
-        rejects<std::system_error>([&] { (void)session.replace_file(operation); });
+        const auto writer = ntfs_test_handle(CreateFileW(path.c_str(), GENERIC_WRITE, 0,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr), "cannot exclusively open the target fixture");
+        session.preserve_replacement_conflict();
     }
-    catch (...)
-    {
-        CloseHandle(writer);
-        throw;
-    }
-    CloseHandle(writer);
-    check(read_fixture_file(path) == "abc", "replacement proceeded while another handle could rename the destination");
+    const auto& saved = session.journal()->conflict();
+    check(saved && saved->state == ConflictCopyState::secured && saved->reason == ConflictReason::inaccessible
+        && saved->target_error == ERROR_SHARING_VIOLATION && read_fixture_file(path) == "abc",
+        "locked target changed or did not receive a verified conflict copy");
 #else
+    auto operation = session.prepare_operation(0);
     static fs::path path;
     path = temp.right_root() / "note";
     rejects<ExecutionJournalError>([&]
@@ -2032,9 +2057,9 @@ void test_replacement_rechecks_competing_writer()
         });
     });
     check(read_fixture_file(path) == "xyz", "replacement overwrote a concurrent edit");
-#endif
     check(read_fixture_file(replacement_backup(temp, *session.journal())) == "abc",
         "replacement lost the approved original after concurrent access");
+#endif
 }
 
 #ifdef _WIN32
@@ -2065,7 +2090,7 @@ void commit_cleanup_fixture(const Fixture& temp)
         "could not commit replacement for cleanup tests");
 }
 
-void test_cleanup_rejects_missing_changed_files_and_current()
+[[maybe_unused]] void test_cleanup_rejects_missing_changed_files_and_current()
 {
     for (int failure = 0; failure < 4; ++failure)
     {
@@ -2099,7 +2124,7 @@ void test_cleanup_rejects_missing_changed_files_and_current()
     }
 }
 
-void test_cleanup_serializes_with_execution_and_other_cleanup()
+[[maybe_unused]] void test_cleanup_serializes_with_execution_and_other_cleanup()
 {
     Fixture temp;
     commit_cleanup_fixture(temp);
@@ -2792,14 +2817,36 @@ int main(int argc, char* argv[])
 #if defined(__linux__) || defined(_WIN32)
     const auto command = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
 #ifdef _WIN32
+    if (command == "--conflict-foreign-target")
+        return MoveFileExW(L"note", L"../staging/original", 0)
+            && MoveFileExW(L"../staging/foreign", L"note", 0) ? 0 : 1;
+    if (command == "--conflict-copy-crash")
+    {
+        try
+        {
+            const SyncPair configured{pair.id, {u8"left", u8"l"}, {u8"right", u8"r"}};
+            const auto baseline = SnapshotStore("store").load_latest(configured);
+            const auto plan = detail::approve_installations("coord", "store", configured, SyncMode::echo,
+                baseline, scan_directory("left"), scan_directory("right"));
+            ExecutionJournalSession session("coord", "store", plan.approval.binding(), plan.coordinator);
+            session.start(another_run, plan.approval);
+            detail::ConflictStaging::preserve(session, []() noexcept { std::_Exit(73); });
+            return 3;
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (command == "--ntfs-replacement-regressions")
     {
         try
         {
             test_ntfs_rename_share_modes();
             std::cout << "PASS: native NTFS replacement share modes\n";
-            test_ntfs_production_replacement_refusal_and_recovery();
-            std::cout << "PASS: production refusal preserves original, backup, journal and snapshot; recovery blocks a foreign target\n";
+            test_ntfs_conflict_preserves_foreign_identity();
+            std::cout << "PASS: Stage A foreign same-content target, conflict copy and unchanged baseline\n";
             return 0;
         }
         catch (const std::exception& error)
@@ -2903,6 +2950,7 @@ int main(int argc, char* argv[])
     }
 #endif
     const std::pair<const char*, void (*)()> tests[]{
+        {"conflict journal format and publication guard", test_conflict_record_round_trip},
         {"round trip and transitions", test_round_trip},
         {"approval and recovery validation", test_approval_and_recovery_validation},
         {"corrupt bytes rejected", test_corrupt_bytes},
@@ -2930,7 +2978,9 @@ int main(int argc, char* argv[])
         {"NTFS preview uses current handle metadata", test_ntfs_preview_uses_open_object_metadata},
         {"NTFS installation denies competing DELETE opens", test_ntfs_namespace_guard_lifetime},
 #endif
+#ifdef __linux__
         {"replacement retains original byte copy", test_replacement_retains_backup},
+#endif
         {"legacy Contribute replacements are blocked", test_contribute_refuses_legacy_replacement_recovery},
         {"Contribute recovery preserves divergence", test_contribute_recovery_publishes_preserved_divergence},
         {"snapshot-only Echo recovery preserves right-only data", test_snapshot_only_echo_recovery_keeps_right_only_data},
@@ -2942,14 +2992,22 @@ int main(int argc, char* argv[])
 #else
         {"Linux blocks unsupported directory removal", test_linux_directory_removal_is_blocked_before_intent},
 #endif
+#ifdef __linux__
         {"cleanup rejects missing, modified and unrelated objects", test_cleanup_rejects_missing_changed_files_and_current},
+#endif
+#ifdef __linux__
         {"cleanup excludes competing sessions", test_cleanup_serializes_with_execution_and_other_cleanup},
+#endif
+#ifdef __linux__
         {"replacement rejects updated targets and occupied backup", test_replacement_blocks_changed_target_and_backup_collision},
+#endif
         {"replacement rechecks a competing writer", test_replacement_rechecks_competing_writer},
 #ifdef _WIN32
         {"replacement preserves alternate NTFS streams", test_windows_replacement_preserves_alternate_stream},
 #endif
+#ifdef __linux__
         {"replacement blocks unresolved backup or publication", test_replacement_blocks_missing_changed_backup_and_failed_publication},
+#endif
         {"installation collision and verified retry", test_installation_collision},
         {"early destination collision is journaled", test_collision_before_staging},
         {"installation rejects parent substitution", test_installation_parent_exchange},

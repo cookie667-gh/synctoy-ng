@@ -222,8 +222,30 @@ struct JournalOperation
     bool operator==(const JournalOperation&) const = default;
 };
 
-enum class RecoveryDisposition { blocked, resume, confirm_publication };
-enum class RecoveryOperationState { unstarted, staged, creation_intent, removal_intent, removed, installed, completed, uncertain };
+enum class ConflictReason { replacement_unavailable, foreign_identity, modified, missing, inaccessible, ambiguous };
+enum class ConflictCopyState { reserved, created, stage_ready, secured, failed };
+
+struct ConflictCopy
+{
+    // One conflict-only action per run. Pair, relative path, original ID and
+    // approved size/hash are bound by approval().operations().front().
+    ObjectIdentity parent;
+    std::u8string name;
+    ConflictReason reason{};
+    std::optional<ObjectIdentity> observed;
+    std::optional<std::uint32_t> target_error;
+    ConflictCopyState state{ConflictCopyState::reserved};
+    std::optional<ObjectIdentity> object{};
+    std::optional<std::uint32_t> copy_error{};
+    bool recovered{};
+
+    bool operator==(const ConflictCopy&) const = default;
+};
+
+[[nodiscard]] std::string_view conflict_reason_name(ConflictReason reason);
+
+enum class RecoveryDisposition { blocked, resume, confirm_publication, confirm_conflict_copy };
+enum class RecoveryOperationState { unstarted, staged, creation_intent, removal_intent, removed, installed, completed, uncertain, conflict_copy };
 
 struct RecoveryOperationAssessment
 {
@@ -294,6 +316,8 @@ public:
     [[nodiscard]] std::vector<CleanupTarget> cleanup_targets() const;
     [[nodiscard]] std::span<const CleanupProgress> cleanup_progress() const noexcept { return cleanup_; }
     void record_cleanup(std::size_t target, CleanupProgress progress);
+    [[nodiscard]] const std::optional<ConflictCopy>& conflict() const noexcept { return conflict_; }
+    void record_conflict(ConflictCopy next);
 
 
     // Recording a transition has no filesystem effect on either sync root.
@@ -327,6 +351,8 @@ private:
     std::optional<ExecutionDigest> expected_inventory_;
     std::uint32_t recovery_attempts_{};
     std::vector<CleanupProgress> cleanup_;
+    std::optional<ConflictCopy> conflict_;
+    void validate_conflict(const ConflictCopy& record) const;
 };
 
 [[nodiscard]] std::vector<std::uint8_t> serialize_execution_journal(const ExecutionJournal& journal);
@@ -336,7 +362,7 @@ private:
 [[nodiscard]] ExpectedPresent inspect_execution_object(const std::filesystem::path& root,
     const RelativePath& relative_path = {});
 
-namespace detail { struct ExecutionStaging; }
+namespace detail { struct ExecutionStaging; struct ConflictStaging; }
 
 // Owns the native handles from the verified observation. Only the internal
 // preparation backend can consume these handles for staging.
@@ -388,6 +414,8 @@ public:
     void verify_operation(std::size_t operation) const;
     [[nodiscard]] ObjectIdentity install_new_file(PreparedExecutionOperation& operation);
     [[nodiscard]] ObjectIdentity replace_file(PreparedExecutionOperation& operation);
+    void preserve_replacement_conflict();
+    void confirm_conflict_copy(const ExecutionRecoveryAssessment& confirmed);
     [[nodiscard]] ObjectIdentity create_directory(PreparedExecutionOperation& operation);
     void remove_empty_directory(PreparedExecutionOperation& operation);
     [[nodiscard]] StagingObservation inspect_staging(ExecutionRunId run_id, std::size_t operation) const;
@@ -414,6 +442,7 @@ private:
     [[nodiscard]] ObjectIdentity recover_replacement(ExecutionRunId run_id, std::size_t operation,
         RecoveryOperationState expected);
     friend struct detail::ExecutionStaging;
+    friend struct detail::ConflictStaging;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
