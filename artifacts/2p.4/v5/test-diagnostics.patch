@@ -1,0 +1,214 @@
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -14,6 +14,7 @@
+ #include <exception>
+ #include <fstream>
+ #include <iostream>
++#include <optional>
+ #include <thread>
+ #include <type_traits>
+ 
+@@ -1697,32 +1698,154 @@
+         throw std::system_error(static_cast<int>(error), std::system_category(), "cannot set isolated fixture DACL");
+ }
+ 
++void report_ntfs_coordinator_owner(const fs::path& path)
++{
++    auto name = path.native();
++    PSECURITY_DESCRIPTOR raw = nullptr;
++    PSID owner = nullptr;
++    PACL acl = nullptr;
++    const auto query = GetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
++        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &raw);
++    const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
++    if (query != ERROR_SUCCESS)
++    {
++        std::cerr << "  owner and DACL query failed, Win32 error " << query << '\n';
++        return;
++    }
++
++    const auto print_sid = [](const char* label, PSID sid)
++    {
++        PSTR text = nullptr;
++        const bool converted = sid && ConvertSidToStringSidA(sid, &text);
++        const std::unique_ptr<void, decltype(&LocalFree)> buffer(text, LocalFree);
++        std::cerr << "  " << label << ": " << (converted ? text : "<unavailable>") << '\n';
++    };
++    print_sid("directory owner SID", owner);
++    SECURITY_DESCRIPTOR_CONTROL control{};
++    DWORD revision{};
++    const bool read_control = GetSecurityDescriptorControl(raw, &control, &revision) != FALSE;
++    std::cerr << "  DACL protected: "
++              << (read_control ? ((control & SE_DACL_PROTECTED) ? "true" : "false") : "<unavailable>")
++              << "\n  DACL present: " << (acl ? "true" : "false") << '\n';
++
++    HANDLE raw_token = nullptr;
++    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_token)
++        && (GetLastError() != ERROR_NO_TOKEN || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token)))
++    {
++        std::cerr << "  current user SID and comparison unavailable, Win32 error " << GetLastError() << '\n';
++        return;
++    }
++
++    const NtfsTestHandle token(raw_token, CloseHandle);
++    alignas(TOKEN_USER) std::array<std::byte, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
++    DWORD size{};
++    if (!GetTokenInformation(token.get(), TokenUser, user.data(), static_cast<DWORD>(user.size()), &size))
++    {
++        std::cerr << "  current user SID and comparison unavailable, Win32 error " << GetLastError() << '\n';
++        return;
++    }
++    const auto user_sid = reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid;
++    print_sid("current user SID", user_sid);
++    std::cerr << "  owner SID matches current user: "
++              << (owner ? (EqualSid(owner, user_sid) ? "true" : "false") : "<unavailable>") << '\n';
++}
++
++void report_ntfs_coordinator_dacl(const fs::path& path)
++{
++    auto name = path.native();
++    PSECURITY_DESCRIPTOR raw = nullptr;
++    const auto error = GetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
++        DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, nullptr, &raw);
++    const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
++    if (error != ERROR_SUCCESS)
++    {
++        std::cerr << "  on-disk DACL unavailable (Win32 " << error << ")\n";
++        return;
++    }
++    LPSTR text = nullptr;
++    if (!ConvertSecurityDescriptorToStringSecurityDescriptorA(raw, SDDL_REVISION_1,
++        DACL_SECURITY_INFORMATION, &text, nullptr))
++    {
++        std::cerr << "  on-disk DACL conversion failed (Win32 " << GetLastError() << ")\n";
++        return;
++    }
++    const std::unique_ptr<void, decltype(&LocalFree)> sddl(text, LocalFree);
++    std::cerr << "  on-disk DACL (SDDL): " << text << '\n';
++}
++
+ void test_ntfs_conflict_coordinator_security()
+ {
+-    const auto start = [](std::wstring_view extra_ace, std::string_view expected_error)
++    const auto start = [](std::string_view name, std::wstring_view extra_ace, std::string_view expected_error)
+     {
++        std::cerr << "CASE: " << name << '\n';
+         Fixture temp;
+-        set_ntfs_coordinator_dacl(temp.coordinator(), extra_ace);
+-        const auto plan = replacement_plan(temp);
+-        ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
+-        if (expected_error.empty())
++        std::optional<ExecutionJournalSession> session;
++        const auto report = [&](const char* actual_error)
+         {
+-            session.start(another_run, plan.approval);
+-            check(session.journal() && fs::exists(temp.journal()), "owner-controlled coordinator did not start");
++            std::error_code status_error;
++            const auto journal_exists = fs::exists(temp.journal(), status_error);
++            std::cerr << "FAIL: " << name
++                      << "\n  configured ACE (SDDL): "
++                      << (extra_ace.empty() ? "<none>" : std::string(extra_ace.begin(), extra_ace.end()))
++                      << "\n  expected exception: " << (expected_error.empty() ? "<none>" : expected_error)
++                      << "\n  actual exception: " << (actual_error ? actual_error : "<none>")
++                      << "\n  session.journal() set: "
++                      << (!session ? "<session unavailable>" : session->journal() ? "true" : "false")
++                      << "\n  journal file exists: " << (journal_exists ? "true" : "false");
++            if (status_error)
++                std::cerr << " (existence check failed: " << status_error.message() << ')';
++            std::cerr << "\n  expected journal set/file exists: "
++                      << (expected_error.empty() ? "true/true" : "false/false") << '\n';
++            report_ntfs_coordinator_dacl(temp.coordinator());
++        };
++
++        bool start_returned = false;
++        std::optional<std::string> rejection_message;
++        try
++        {
++            set_ntfs_coordinator_dacl(temp.coordinator(), extra_ace);
++            const auto plan = replacement_plan(temp);
++            session.emplace(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
++            if (expected_error.empty())
++                session->start(another_run, plan.approval);
++            else
++            {
++                const auto error = rejects<ExecutionJournalError>([&]
++                {
++                    session->start(another_run, plan.approval);
++                    start_returned = true;
++                });
++                rejection_message = error.what();
++                check(error.what() == expected_error, "unexpected coordinator exception message");
++                if (session->journal() || fs::exists(temp.journal()))
++                {
++                    check(false, "coordinator wrote a journal despite rejection");
++                }
++                return;
++            }
+         }
+-        else
++        catch (const std::exception& error)
+         {
+-            const auto error = rejects<ExecutionJournalError>([&] { session.start(another_run, plan.approval); });
+-            check(error.what() == expected_error && !session.journal() && !fs::exists(temp.journal()),
+-                "coordinator did not reject the configured ACE before writing the journal");
++            const char* actual = start_returned ? nullptr : (rejection_message ? rejection_message->c_str() : error.what());
++            report(actual);
++            if (actual && std::string_view(actual) == "conflict coordinator must be owned and protected by the current user")
++                report_ntfs_coordinator_owner(temp.coordinator());
++            throw;
+         }
++
++        if (session->journal() && fs::exists(temp.journal()))
++            return;
++        report(nullptr);
++        check(false, "owner-controlled coordinator did not start");
+     };
+-    start(L"", "");
++    start("regular ACL", L"", "");
+     constexpr auto foreign_grant = "conflict coordinator grants mutation to another principal";
+-    start(L"(A;;0x2;;;WD)", foreign_grant);  // FILE_ADD_FILE
+-    start(L"(A;;0x40;;;WD)", foreign_grant); // FILE_DELETE_CHILD
+-    start(L"(XA;;FR;;;WD;(Exists @User.SynctoyProbe))", "unsupported conflict coordinator access entry");
++    start("FILE_ADD_FILE", L"(A;;0x2;;;WD)", foreign_grant);
++    start("FILE_DELETE_CHILD", L"(A;;0x40;;;WD)", foreign_grant);
++    start("unsupported ACE type", L"(XA;;FR;;;WD;(Exists @User.SynctoyProbe))",
++        "unsupported conflict coordinator access entry");
+ 
++    std::cerr << "CASE: different owner\n";
+     // Assigning an unrelated owner on disk can require SeRestorePrivilege.
+     // Feed the real policy a Windows descriptor with a different owner SID.
+     PSECURITY_DESCRIPTOR raw = nullptr;
+@@ -1739,10 +1862,29 @@
+     DWORD size = static_cast<DWORD>(user.size());
+     check(CreateWellKnownSid(WinBuiltinUsersSid, nullptr, user.data(), &size) != FALSE,
+         "cannot construct distinct caller SID");
+-    const auto foreign_owner = rejects<ExecutionJournalError>(
+-        [&] { detail::check_conflict_directory_acl_for_test(owner, acl, user.data()); });
+-    check(std::string_view(foreign_owner.what()) == "conflict coordinator must be owned and protected by the current user",
+-        "foreign owner did not trigger the ownership check");
++    constexpr std::string_view expected_owner_error = "conflict coordinator must be owned and protected by the current user";
++    bool owner_check_returned = false;
++    std::optional<std::string> owner_rejection;
++    try
++    {
++        const auto error = rejects<ExecutionJournalError>([&]
++        {
++            detail::check_conflict_directory_acl_for_test(owner, acl, user.data());
++            owner_check_returned = true;
++        });
++        owner_rejection = error.what();
++        check(*owner_rejection == expected_owner_error, "foreign owner did not trigger the ownership check");
++    }
++    catch (const std::exception& error)
++    {
++        std::cerr << "FAIL: different owner"
++                  << "\n  expected exception: " << expected_owner_error
++                  << "\n  actual exception: "
++                  << (owner_check_returned ? "<none>" : (owner_rejection ? owner_rejection->c_str() : error.what()))
++                  << "\n  session.journal() set: <not applicable>"
++                  << "\n  journal file exists: <not applicable>\n";
++        throw;
++    }
+ 
+     Fixture temp(false);
+     const auto swapped = rejects<ExecutionJournalError>([&]
