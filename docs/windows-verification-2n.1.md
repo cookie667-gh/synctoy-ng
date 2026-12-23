@@ -150,3 +150,10 @@ The available host is Linux on OverlayFS. Neither the native MSVC
 Debug and Release builds nor the two NTFS acceptance cases have run.
 The source manifest and the expected test log markers are recorded.
 [2p.1 verification environment](../artifacts/2p.1/v1/environment.md)
+
+## Stage A source integration (2p.3)
+
+The Stage A source is integrated and matches the 2p.1 manifest.
+Fresh Windows x64 cross-builds linked in Debug and Release. Both
+native NTFS acceptance cases remain pending.
+[2p.3 integration and verification](../artifacts/2p.3/v1/summary.md)

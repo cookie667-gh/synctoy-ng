@@ -91,11 +91,16 @@ MSVC x64 builds and local NTFS measurements remain pending.
 ## NTFS conflict preservation (2p)
 
 Stage A preserves the approved incoming version in a protected local
-coordinator and leaves the existing NTFS target untouched. The local
-implementation passed Linux tests and cross-built for Windows x64. The
-native acceptance runs remain pending.
+coordinator and leaves the existing NTFS target untouched. The
+implementation is integrated on the work branch. The integrated source
+passed Linux tests and cross-built for Windows x64. Native acceptance
+remains pending.
 [Stage A status](artifacts/2p/v1/summary.md)
 
 The separate 2p.1 native verification remains blocked by the lack of
 a reachable Windows/MSVC x64 test host with the Stage A source state.
 [2p.1 verification status](artifacts/2p.1/v1/summary.md)
+
+The 2p.3 report records the restored source baseline, verified patch
+application and fresh build and test results.
+[Stage A integration report](artifacts/2p.3/v1/summary.md)

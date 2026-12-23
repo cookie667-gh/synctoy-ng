@@ -1,5 +1,10 @@
 # Stage A · Quellcode-Transfer
 
+Der Patch wurde inzwischen aus der freigegebenen Basis in den
+Arbeitsbranch integriert. Die folgenden Details dokumentieren
+den ursprünglichen Transferstand.
+[2p.3-Integrationsbericht](../../../2p.3/v1/summary.md)
+
 `stage-a-2p.patch` enthält den isolierten Code- und Test-Diff von
 Arbeitspaket 2p. Er ändert sieben Dateien.
 

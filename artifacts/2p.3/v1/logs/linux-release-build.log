@@ -1,0 +1,29 @@
+Command: /workspace/scratch/work/cmake-tool/cmake/data/bin/cmake --build /workspace/scratch/work/2p3-verification.AeoUdAS6/linux-release --parallel 3
+[  5%] Building CXX object CMakeFiles/synctoy_core.dir/src/directory_scanner.cpp.o
+[ 10%] Building CXX object CMakeFiles/synctoy_core.dir/src/execution_journal.cpp.o
+[ 15%] Building CXX object CMakeFiles/synctoy_core.dir/src/execution_hash.cpp.o
+[ 21%] Building CXX object CMakeFiles/synctoy_core.dir/src/snapshot.cpp.o
+[ 26%] Building CXX object CMakeFiles/synctoy_core.dir/src/snapshot_store.cpp.o
+[ 31%] Building CXX object CMakeFiles/synctoy_core.dir/src/sync_preview.cpp.o
+[ 36%] Linking CXX static library libsynctoy_core.a
+[ 36%] Built target synctoy_core
+[ 42%] Building CXX object CMakeFiles/synctoy-ng.dir/src/main.cpp.o
+[ 47%] Building CXX object CMakeFiles/synctoy-execution-journal-tests.dir/tests/execution_journal_tests.cpp.o
+[ 52%] Building CXX object CMakeFiles/synctoy-tests.dir/tests/directory_scanner_tests.cpp.o
+[ 57%] Linking CXX executable synctoy-ng
+[ 63%] Linking CXX executable synctoy-tests
+[ 63%] Built target synctoy-tests
+[ 68%] Building CXX object CMakeFiles/synctoy-snapshot-tests.dir/tests/snapshot_tests.cpp.o
+[ 68%] Built target synctoy-ng
+[ 73%] Building CXX object CMakeFiles/synctoy-sync-preview-tests.dir/tests/sync_preview_tests.cpp.o
+[ 78%] Linking CXX executable synctoy-snapshot-tests
+[ 78%] Built target synctoy-snapshot-tests
+[ 84%] Building CXX object CMakeFiles/synctoy-snapshot-store-tests.dir/tests/snapshot_store_tests.cpp.o
+[ 89%] Linking CXX executable synctoy-sync-preview-tests
+[ 89%] Built target synctoy-sync-preview-tests
+[ 94%] Linking CXX executable synctoy-snapshot-store-tests
+[ 94%] Built target synctoy-snapshot-store-tests
+[100%] Linking CXX executable synctoy-execution-journal-tests
+[100%] Built target synctoy-execution-journal-tests
+
+Exit code: 0

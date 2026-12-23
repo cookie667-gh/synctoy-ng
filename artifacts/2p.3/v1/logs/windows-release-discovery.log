@@ -1,0 +1,16 @@
+Command: /workspace/scratch/work/cmake-tool/cmake/data/bin/ctest --test-dir /workspace/scratch/work/2p3-verification.AeoUdAS6/windows-release -N
+Internal ctest changing into directory: /workspace/scratch/work/2p3-verification.AeoUdAS6/windows-release
+Test project /workspace/scratch/work/2p3-verification.AeoUdAS6/windows-release
+  Test #1: execution_journal_tests
+  Test #2: ntfs_replacement_regression_tests
+  Test #3: directory_scanner_tests
+  Test #4: snapshot_tests
+  Test #5: sync_preview_tests
+  Test #6: preview_cli_tests
+  Test #7: sync_cli_tests
+  Test #8: snapshot_store_tests
+  Test #9: snapshot_store_unc_tests
+
+Total Tests: 9
+
+Exit code: 0

@@ -1,0 +1,10 @@
+artifacts/2p/v1/transfer/stage-a-2p.patch: OK
+include/synctoy/execution_journal.h: OK
+src/execution_journal.cpp: OK
+src/execution_staging.h: OK
+src/main.cpp: OK
+src/snapshot_store.cpp: OK
+tests/execution_journal_tests.cpp: OK
+tests/sync_cli_tests.cmake: OK
+git apply --check --index: exit 0
+git apply --index: exit 0

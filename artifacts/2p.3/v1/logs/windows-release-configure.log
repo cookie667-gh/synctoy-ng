@@ -1,0 +1,19 @@
+Command: /workspace/scratch/work/cmake-tool/cmake/data/bin/cmake -S /workspace/scratch/work/synctoy-2n6-publication.XD698E6r -B /workspace/scratch/work/2p3-verification.AeoUdAS6/windows-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=/workspace/scratch/work/windows-toolchain/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-clang++
+-- The CXX compiler identification is Clang 23.1.8
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /workspace/scratch/work/windows-toolchain/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-clang++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Failed
+-- Looking for pthread_create in pthreads
+-- Looking for pthread_create in pthreads - not found
+-- Looking for pthread_create in pthread
+-- Looking for pthread_create in pthread - found
+-- Found Threads: TRUE
+-- Configuring done
+-- Generating done
+-- Build files have been written to: /workspace/scratch/work/2p3-verification.AeoUdAS6/windows-release
+
+Exit code: 0
