@@ -1,0 +1,315 @@
+diff --git a/src/snapshot_store.cpp b/src/snapshot_store.cpp
+index 4cd8995..7b3342e 100644
+--- a/src/snapshot_store.cpp
++++ b/src/snapshot_store.cpp
+@@ -2323,8 +2323,101 @@ bool may_have_installed(const InstallationRecord& installation)
+         && *last_attempt != InstallationEvent::validation_failed;
+ }
+ 
++#ifdef _WIN32
++void check_conflict_directory_acl(PSID owner_sid, PACL acl, PSID user_sid)
++{
++    if (!acl || !owner_sid || !EqualSid(owner_sid, user_sid))
++        throw ExecutionJournalError("conflict coordinator must be owned and protected by the current user");
++
++    // A directory grant can remove a file independently of its private DACL.
++    constexpr ACCESS_MASK mutating = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
++        | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE;
++    for (DWORD i = 0; i < acl->AceCount; ++i)
++    {
++        void* entry = nullptr;
++        if (!GetAce(acl, i, &entry))
++            windows_error("cannot inspect conflict coordinator access entry");
++        const auto* header = static_cast<const ACE_HEADER*>(entry);
++        if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE)
++            continue;
++        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
++            throw ExecutionJournalError("unsupported conflict coordinator access entry");
++        auto* grant = static_cast<ACCESS_ALLOWED_ACE*>(entry);
++        auto* sid = &grant->SidStart;
++        if ((grant->Mask & mutating) && !EqualSid(sid, owner_sid)
++            && !IsWellKnownSid(sid, WinLocalSystemSid) && !IsWellKnownSid(sid, WinBuiltinAdministratorsSid)
++            && !IsWellKnownSid(sid, WinCreatorOwnerRightsSid))
++            throw ExecutionJournalError("conflict coordinator grants mutation to another principal");
++    }
++}
++
++std::vector<Handle> protect_windows_conflict_directory(const fs::path& path, const Handle& coordinator)
++{
++    auto guards = open_store_chain(path, DirectorySharing::deny_rename);
++    if (guards.empty() || !same_live_object(guards.back(), coordinator))
++        throw ExecutionJournalError("conflict coordinator no longer matches the execution directory");
++    check_local_ntfs(guards.back());
++
++    // Keep the entire checked chain pinned while opening the leaf through its parent.
++    auto leaf = path.lexically_normal();
++    if (leaf.filename().empty())
++        leaf = leaf.parent_path();
++    if (guards.size() < 2 || leaf.filename().empty())
++        throw ExecutionJournalError("conflict coordinator needs a parent directory");
++    DWORD open_error = ERROR_SUCCESS;
++    constexpr ULONG directory_file = 0x00000001; // FILE_DIRECTORY_FILE
++    const auto security_handle = open_windows_relative(guards[guards.size() - 2], leaf.filename(),
++        READ_CONTROL | FILE_READ_ATTRIBUTES, windows_directory_sharing(DirectorySharing::deny_rename),
++        nt_open_existing, open_error, nullptr, directory_file);
++    if (!security_handle)
++        windows_error("cannot read conflict coordinator security", open_error);
++    check_handle(security_handle, true);
++    if (!same_live_object(security_handle, coordinator))
++        throw ExecutionJournalError("conflict coordinator identity changed");
++
++    PSID owner_sid = nullptr;
++    PACL acl = nullptr;
++    PSECURITY_DESCRIPTOR raw = nullptr;
++    const auto error = GetSecurityInfo(security_handle.get(), SE_FILE_OBJECT,
++        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sid, nullptr, &acl, nullptr, &raw);
++    const std::unique_ptr<void, decltype(&LocalFree)> security(raw, LocalFree);
++    if (error != ERROR_SUCCESS)
++        windows_error("cannot inspect conflict coordinator access control", error);
++
++    HANDLE raw_token = nullptr;
++    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_token))
++    {
++        if (GetLastError() != ERROR_NO_TOKEN || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token))
++            windows_error("cannot identify the conflict coordinator owner");
++    }
++    const Handle token_handle(raw_token);
++    alignas(TOKEN_USER) std::array<std::byte, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
++    DWORD size = 0;
++    if (!GetTokenInformation(token_handle.get(), TokenUser, user.data(), static_cast<DWORD>(user.size()), &size))
++        windows_error("cannot inspect current user identity");
++    TOKEN_USER token_user{};
++    std::memcpy(&token_user, user.data(), sizeof(token_user));
++    check_conflict_directory_acl(owner_sid, acl, token_user.User.Sid);
++    return guards;
++}
++#endif
++
+ } // namespace
+ 
++#ifdef _WIN32
++void detail::check_conflict_directory_acl_for_test(void* owner, void* acl, void* user)
++{
++    check_conflict_directory_acl(owner, static_cast<PACL>(acl), user);
++}
++
++void detail::check_conflict_directory_identity_for_test(const fs::path& path, void (*replace)(const fs::path&))
++{
++    const auto original = open_execution_directory(path);
++    replace(path);
++    (void)protect_windows_conflict_directory(path, original);
++}
++#endif
++
+ struct ExecutionJournalSession::Impl
+ {
+     Impl(const fs::path& coordinator_root, const fs::path& store_root,
+@@ -2385,63 +2478,7 @@ struct ExecutionJournalSession::Impl
+ #ifdef _WIN32
+     std::vector<Handle> protect_conflict_directory() const
+     {
+-        auto guards = open_store_chain(coordinator_path, DirectorySharing::deny_rename);
+-        if (guards.empty() || !same_live_object(guards.back(), coordinator))
+-            throw ExecutionJournalError("conflict coordinator no longer matches the execution directory");
+-        check_local_ntfs(guards.back());
+-        const Handle security_handle(ReOpenFile(guards.back().get(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+-            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+-        if (!security_handle)
+-            windows_error("cannot read conflict coordinator security");
+-        if (!same_live_object(security_handle, coordinator))
+-            throw ExecutionJournalError("conflict coordinator identity changed");
+-
+-        PSID owner_sid = nullptr;
+-        PACL acl = nullptr;
+-        PSECURITY_DESCRIPTOR raw = nullptr;
+-        const auto error = GetSecurityInfo(security_handle.get(), SE_FILE_OBJECT,
+-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sid, nullptr, &acl, nullptr, &raw);
+-        const std::unique_ptr<void, decltype(&LocalFree)> security(raw, LocalFree);
+-        if (error != ERROR_SUCCESS)
+-            windows_error("cannot inspect conflict coordinator access control", error);
+-
+-        HANDLE raw_token = nullptr;
+-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_token))
+-        {
+-            if (GetLastError() != ERROR_NO_TOKEN || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token))
+-                windows_error("cannot identify the conflict coordinator owner");
+-        }
+-        const Handle token_handle(raw_token);
+-        alignas(TOKEN_USER) std::array<std::byte, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
+-        DWORD size = 0;
+-        if (!GetTokenInformation(token_handle.get(), TokenUser, user.data(), static_cast<DWORD>(user.size()), &size))
+-            windows_error("cannot inspect current user identity");
+-        TOKEN_USER token_user{};
+-        std::memcpy(&token_user, user.data(), sizeof(token_user));
+-        if (!acl || !owner_sid || !EqualSid(owner_sid, token_user.User.Sid))
+-            throw ExecutionJournalError("conflict coordinator must be owned and protected by the current user");
+-
+-        // A directory grant can remove a file independently of its private DACL.
+-        constexpr ACCESS_MASK mutating = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
+-            | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE;
+-        for (DWORD i = 0; i < acl->AceCount; ++i)
+-        {
+-            void* entry = nullptr;
+-            if (!GetAce(acl, i, &entry))
+-                windows_error("cannot inspect conflict coordinator access entry");
+-            const auto* header = static_cast<const ACE_HEADER*>(entry);
+-            if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE)
+-                continue;
+-            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+-                throw ExecutionJournalError("unsupported conflict coordinator access entry");
+-            auto* grant = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+-            auto* sid = &grant->SidStart;
+-            if ((grant->Mask & mutating) && !EqualSid(sid, owner_sid)
+-                && !IsWellKnownSid(sid, WinLocalSystemSid) && !IsWellKnownSid(sid, WinBuiltinAdministratorsSid)
+-                && !IsWellKnownSid(sid, WinCreatorOwnerRightsSid))
+-                throw ExecutionJournalError("conflict coordinator grants mutation to another principal");
+-        }
+-        return guards;
++        return protect_windows_conflict_directory(coordinator_path, coordinator);
+     }
+ 
+     ConflictCopy observe_replacement_target(const Handle& root) const
+diff --git a/src/snapshot_store_test_access.h b/src/snapshot_store_test_access.h
+index f8b946e..f8ab73a 100644
+--- a/src/snapshot_store_test_access.h
++++ b/src/snapshot_store_test_access.h
+@@ -22,6 +22,10 @@ namespace synctoy { class PreparedExecutionOperation; struct ExecutionRecoveryAs
+ namespace synctoy::detail
+ {
+ 
++void check_conflict_directory_acl_for_test(void* owner, void* acl, void* user);
++void check_conflict_directory_identity_for_test(const std::filesystem::path& path,
++    void (*replace)(const std::filesystem::path&));
++
+ enum class DirectoryRemovalCheckpoint { before_delete, namespace_absent, receipt };
+ using DirectoryRemovalFault = void (*)(DirectoryRemovalCheckpoint) noexcept;
+ void remove_directory_for_test(ExecutionJournalSession& session, PreparedExecutionOperation& operation,
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index 0965fb8..bd771b5 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -25,6 +25,8 @@
+ #define NOMINMAX
+ #endif
+ #include <windows.h>
++#include <aclapi.h>
++#include <sddl.h>
+ #include <winternl.h>
+ #endif
+ 
+@@ -1663,6 +1665,99 @@ Function ntfs_test_function(const char* name)
+     return reinterpret_cast<Function>(address);
+ }
+ 
++void set_ntfs_coordinator_dacl(const fs::path& path, std::wstring_view extra_ace)
++{
++    HANDLE raw_token = nullptr;
++    check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) != FALSE,
++        "cannot open the fixture process token");
++    const auto token = ntfs_test_handle(raw_token, "cannot retain fixture token");
++    alignas(TOKEN_USER) std::array<std::byte, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user{};
++    DWORD size{};
++    check(GetTokenInformation(token.get(), TokenUser, user.data(), static_cast<DWORD>(user.size()), &size) != FALSE,
++        "cannot read fixture user");
++    LPWSTR sid_text = nullptr;
++    check(ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sid_text) != FALSE,
++        "cannot format fixture user SID");
++    const std::unique_ptr<void, decltype(&LocalFree)> sid(sid_text, LocalFree);
++
++    auto sddl = std::wstring(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;") + sid_text + L")";
++    sddl += extra_ace;
++    PSECURITY_DESCRIPTOR raw = nullptr;
++    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw, nullptr) != FALSE,
++        "cannot build fixture DACL");
++    const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
++    BOOL present{}, defaulted{};
++    PACL acl = nullptr;
++    check(GetSecurityDescriptorDacl(raw, &present, &acl, &defaulted) && present && acl,
++        "cannot retrieve fixture DACL");
++    auto name = path.native();
++    const auto error = SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
++        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
++    if (error != ERROR_SUCCESS)
++        throw std::system_error(static_cast<int>(error), std::system_category(), "cannot set isolated fixture DACL");
++}
++
++void test_ntfs_conflict_coordinator_security()
++{
++    const auto start = [](std::wstring_view extra_ace, std::string_view expected_error)
++    {
++        Fixture temp;
++        set_ntfs_coordinator_dacl(temp.coordinator(), extra_ace);
++        const auto plan = replacement_plan(temp);
++        ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
++        if (expected_error.empty())
++        {
++            session.start(another_run, plan.approval);
++            check(session.journal() && fs::exists(temp.journal()), "owner-controlled coordinator did not start");
++        }
++        else
++        {
++            const auto error = rejects<ExecutionJournalError>([&] { session.start(another_run, plan.approval); });
++            check(error.what() == expected_error && !session.journal() && !fs::exists(temp.journal()),
++                "coordinator did not reject the configured ACE before writing the journal");
++        }
++    };
++    start(L"", "");
++    constexpr auto foreign_grant = "conflict coordinator grants mutation to another principal";
++    start(L"(A;;0x2;;;WD)", foreign_grant);  // FILE_ADD_FILE
++    start(L"(A;;0x40;;;WD)", foreign_grant); // FILE_DELETE_CHILD
++    start(L"(XA;;FR;;;WD;(Exists @User.SynctoyProbe))", "unsupported conflict coordinator access entry");
++
++    // Assigning an unrelated owner on disk can require SeRestorePrivilege.
++    // Feed the real policy a Windows descriptor with a different owner SID.
++    PSECURITY_DESCRIPTOR raw = nullptr;
++    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:SYD:P(A;;FA;;;SY)",
++        SDDL_REVISION_1, &raw, nullptr) != FALSE, "cannot build foreign-owner descriptor");
++    const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
++    PSID owner = nullptr;
++    PACL acl = nullptr;
++    BOOL present{}, defaulted{};
++    check(GetSecurityDescriptorOwner(raw, &owner, &defaulted)
++        && GetSecurityDescriptorDacl(raw, &present, &acl, &defaulted) && present && acl,
++        "cannot retrieve foreign-owner descriptor fields");
++    alignas(SID) std::array<std::byte, SECURITY_MAX_SID_SIZE> user{};
++    DWORD size = static_cast<DWORD>(user.size());
++    check(CreateWellKnownSid(WinBuiltinUsersSid, nullptr, user.data(), &size) != FALSE,
++        "cannot construct distinct caller SID");
++    const auto foreign_owner = rejects<ExecutionJournalError>(
++        [&] { detail::check_conflict_directory_acl_for_test(owner, acl, user.data()); });
++    check(std::string_view(foreign_owner.what()) == "conflict coordinator must be owned and protected by the current user",
++        "foreign owner did not trigger the ownership check");
++
++    Fixture temp(false);
++    const auto swapped = rejects<ExecutionJournalError>([&]
++    {
++        detail::check_conflict_directory_identity_for_test(temp.coordinator(), [](const fs::path& path)
++        {
++            fs::rename(path, path.parent_path() / "former-coordinator");
++            check(fs::create_directory(path), "cannot install a competing coordinator directory");
++        });
++    });
++    check(std::string_view(swapped.what()) == "conflict coordinator no longer matches the execution directory"
++        && fs::exists(temp.coordinator().parent_path() / "former-coordinator") && !fs::exists(temp.journal()),
++        "replaced coordinator did not trigger the expected identity check");
++}
++
+ void test_ntfs_rename_share_modes()
+ {
+     constexpr DWORD read_delete = FILE_SHARE_READ | FILE_SHARE_DELETE;
+@@ -2839,10 +2934,14 @@ int main(int argc, char* argv[])
+             return 1;
+         }
+     }
+-    if (command == "--ntfs-replacement-regressions")
++    if (command == "--ntfs-coordinator-security" || command == "--ntfs-replacement-regressions")
+     {
+         try
+         {
++            test_ntfs_conflict_coordinator_security();
++            std::cout << "PASS: NTFS conflict coordinator security\n";
++            if (command == "--ntfs-coordinator-security")
++                return 0;
+             test_ntfs_rename_share_modes();
+             std::cout << "PASS: native NTFS replacement share modes\n";
+             test_ntfs_conflict_preserves_foreign_identity();

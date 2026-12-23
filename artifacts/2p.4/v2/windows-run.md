@@ -1,6 +1,6 @@
 # Native Abnahme der lokalen Korrektur
 
-Die Befehle setzen voraus, dass die drei lokalen Änderungen aus der Cloud vorliegen und auf dem bestehenden Windows-Checkout angewendet wurden. Die GitHub-Dokumentation enthält keinen Quellpatch. Der Launcher aus v1 erwartet die unveränderten Quellprüfsummen und eignet sich deshalb nicht für diesen gezielt geänderten Arbeitsstand.
+Vor dem Testlauf die drei Änderungen mit dem [veröffentlichten Patch](source.patch) nach [Übertragungsanleitung](source-patch.md) in den Windows-Checkout übernehmen. Für diesen Arbeitsstand die folgenden Befehle verwenden. Der Launcher aus v1 erwartet die ursprünglichen Quellprüfsummen.
 
 In einer Windows-PowerShell mit dem vorhandenen MSVC-x64-Toolchain ausführen. Für Visual Studio 2026 wird der passende CMake-Generator unten verwendet. Die Shell sollte auf echtem Windows x64 laufen. Bei einer anderen vorhandenen Visual-Studio-Version den passenden Generator auswählen. Keine Installation für den Testlauf.
 
