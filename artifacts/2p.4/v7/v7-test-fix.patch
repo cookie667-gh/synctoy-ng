@@ -1,0 +1,39 @@
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -1851,8 +1851,34 @@
+     constexpr auto foreign_grant = "conflict coordinator grants mutation to another principal";
+     start("FILE_ADD_FILE", L"(A;;0x2;;;WD)", foreign_grant);
+     start("FILE_DELETE_CHILD", L"(A;;0x40;;;WD)", foreign_grant);
+-    start("unsupported ACE type", L"(XA;;FR;;;WD;(Exists @User.SynctoyProbe))",
+-        "unsupported conflict coordinator access entry");
++    std::cerr << "CASE: unsupported ACE type\n";
++    // Exercise the same policy with an in-memory callback ACE. No conditional
++    // expression or filesystem acceptance is required to reject the ACE type.
++    alignas(SID) std::array<std::byte, SECURITY_MAX_SID_SIZE> principal{};
++    DWORD principal_size = static_cast<DWORD>(principal.size());
++    const auto require_win32 = [](BOOL result, const char* operation)
++    {
++        if (!result)
++            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), operation);
++    };
++    require_win32(CreateWellKnownSid(WinWorldSid, nullptr, principal.data(), &principal_size),
++        "CreateWellKnownSid for unsupported ACE fixture");
++    alignas(DWORD) std::array<std::byte, sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE> acl_bytes{};
++    auto* callback_acl = reinterpret_cast<PACL>(acl_bytes.data());
++    require_win32(InitializeAcl(callback_acl, static_cast<DWORD>(acl_bytes.size()), ACL_REVISION),
++        "InitializeAcl for unsupported ACE fixture");
++    require_win32(AddAccessAllowedAce(callback_acl, ACL_REVISION, FILE_GENERIC_READ, principal.data()),
++        "AddAccessAllowedAce for unsupported ACE fixture");
++    void* entry = nullptr;
++    require_win32(GetAce(callback_acl, 0, &entry), "GetAce for unsupported ACE fixture");
++    // The callback ACE has the same header, mask and SID layout. Its optional
++    // application data is empty because this test never evaluates a condition.
++    static_cast<ACE_HEADER*>(entry)->AceType = ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
++    const auto unsupported = rejects<ExecutionJournalError>([&]
++    {
++        detail::check_conflict_directory_acl_for_test(principal.data(), callback_acl, principal.data());
++    });
++    check(std::string_view(unsupported.what()) == "unsupported conflict coordinator access entry", unsupported.what());
+ 
+     std::cerr << "CASE: different owner\n";
+     // Assigning an unrelated owner on disk can require SeRestorePrivilege.
