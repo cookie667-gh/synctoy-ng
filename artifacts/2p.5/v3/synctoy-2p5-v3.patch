@@ -1,0 +1,194 @@
+diff --git a/src/snapshot_store.cpp b/src/snapshot_store.cpp
+index 4cd8995..7d7b558 100644
+--- a/src/snapshot_store.cpp
++++ b/src/snapshot_store.cpp
+@@ -2386,13 +2386,19 @@ struct ExecutionJournalSession::Impl
+     std::vector<Handle> protect_conflict_directory() const
+     {
+         auto guards = open_store_chain(coordinator_path, DirectorySharing::deny_rename);
+-        if (guards.empty() || !same_live_object(guards.back(), coordinator))
++        if (guards.size() < 2 || !same_live_object(guards.back(), coordinator))
+             throw ExecutionJournalError("conflict coordinator no longer matches the execution directory");
+         check_local_ntfs(guards.back());
+-        const Handle security_handle(ReOpenFile(guards.back().get(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+-            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
++
++        // ReOpenFile requires a handle originating from CreateFile. The pinned
++        // coordinator chain was opened with NtCreateFile, so reopen the final
++        // component relative to its already-pinned parent instead.
++        DWORD open_error = ERROR_SUCCESS;
++        const Handle security_handle(open_windows_relative(guards[guards.size() - 2],
++            coordinator_path.filename(), READ_CONTROL | FILE_READ_ATTRIBUTES,
++            windows_directory_sharing(DirectorySharing::deny_rename), nt_open_existing, open_error));
+         if (!security_handle)
+-            windows_error("cannot read conflict coordinator security");
++            windows_error("cannot read conflict coordinator security", open_error);
+         if (!same_live_object(security_handle, coordinator))
+             throw ExecutionJournalError("conflict coordinator identity changed");
+ 
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index 0965fb8..3007423 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -26,6 +26,7 @@
+ #endif
+ #include <windows.h>
+ #include <winternl.h>
++#include <aclapi.h>
+ #endif
+ 
+ namespace
+@@ -45,6 +46,58 @@ const SyncPair pair{{9}, {u8"/left", u8"left-id"}, {u8"/right", u8"right-id"}};
+ constexpr ExpectedFileContent content{17, {0xC0, 0xDE, 0x42}};
+ static_assert(!std::is_copy_assignable_v<ExecutionApproval>);
+ 
++#ifdef _WIN32
++void secure_test_coordinator(const fs::path& path)
++{
++    HANDLE raw_token = nullptr;
++    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token))
++        throw std::runtime_error("OpenProcessToken failed while securing test coordinator");
++    const auto close_token = [](HANDLE handle) { if (handle) CloseHandle(handle); };
++    const std::unique_ptr<void, decltype(close_token)> token(raw_token, close_token);
++
++    DWORD required = 0;
++    (void)GetTokenInformation(raw_token, TokenUser, nullptr, 0, &required);
++    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || required == 0)
++        throw std::runtime_error("cannot size current-user token information");
++    std::vector<std::byte> token_data(required);
++    if (!GetTokenInformation(raw_token, TokenUser, token_data.data(), required, &required))
++        throw std::runtime_error("cannot read current-user token information");
++    const auto* user = reinterpret_cast<const TOKEN_USER*>(token_data.data());
++
++    std::array<std::byte, SECURITY_MAX_SID_SIZE> system_sid{};
++    std::array<std::byte, SECURITY_MAX_SID_SIZE> administrators_sid{};
++    DWORD system_size = static_cast<DWORD>(system_sid.size());
++    DWORD administrators_size = static_cast<DWORD>(administrators_sid.size());
++    if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid.data(), &system_size)
++        || !CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators_sid.data(), &administrators_size))
++        throw std::runtime_error("cannot create well-known coordinator security identities");
++
++    EXPLICIT_ACCESSW grants[3]{};
++    PSID principals[]{user->User.Sid, system_sid.data(), administrators_sid.data()};
++    for (std::size_t i = 0; i < std::size(grants); ++i)
++    {
++        grants[i].grfAccessPermissions = FILE_ALL_ACCESS;
++        grants[i].grfAccessMode = SET_ACCESS;
++        grants[i].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
++        grants[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
++        grants[i].Trustee.TrusteeType = TRUSTEE_IS_USER;
++        grants[i].Trustee.ptstrName = static_cast<LPWSTR>(principals[i]);
++    }
++
++    PACL raw_acl = nullptr;
++    const auto acl_error = SetEntriesInAclW(static_cast<ULONG>(std::size(grants)), grants, nullptr, &raw_acl);
++    if (acl_error != ERROR_SUCCESS)
++        throw std::runtime_error("SetEntriesInAclW failed while securing test coordinator");
++    const std::unique_ptr<void, decltype(&LocalFree)> acl(raw_acl, LocalFree);
++
++    const auto error = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
++        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
++        user->User.Sid, nullptr, raw_acl, nullptr);
++    if (error != ERROR_SUCCESS)
++        throw std::runtime_error("SetNamedSecurityInfoW failed while securing test coordinator");
++}
++#endif
++
+ void check(bool condition, const char* message)
+ {
+     if (!condition)
+@@ -341,6 +394,9 @@ public:
+             if (fs::create_directory(root))
+             {
+                 fs::create_directory(coordinator());
++#ifdef _WIN32
++                secure_test_coordinator(coordinator());
++#endif
+                 fs::create_directory(store());
+                 fs::create_directory(other_store());
+                 fs::create_directory(left_root());
+@@ -1194,9 +1250,10 @@ void test_installation_parent_exchange()
+     const auto error = rejects<std::system_error>([&] { (void)session.install_new_file(prepared); });
+     check(error.code().value() == ERROR_SHARING_VIOLATION, "NTFS did not report the conflicting DELETE handle");
+     const auto& op = session.journal()->progress().front();
+-    check(session.recovery_required() && op.installation->events.back() == InstallationEvent::validation_failed
+-        && !fs::exists(temp.right_root() / "note") && fs::exists(temp.right_root() / fs::path(stage.path.back())),
+-        "competing NTFS directory handle reached installation");
++    check(!session.recovery_required() && !op.installation
++        && !fs::exists(temp.right_root() / "note")
++        && fs::exists(temp.right_root() / fs::path(stage.path.back())),
++        "competing NTFS directory handle did not block installation before its intent");
+ #else
+     rejects<ExecutionJournalError>([&]
+     {
+@@ -2606,9 +2663,27 @@ void test_ntfs_directory_removal_rechecks_changes_and_preserves_neighbors()
+         }
+         else if (change == 2)
+         {
+-            fs::rename(parent, temp.staging() / "old-parent");
++            const auto displaced_parent = temp.staging() / "old-parent";
++            std::error_code rename_error;
++            fs::rename(parent, displaced_parent, rename_error);
++            if (rename_error == std::errc::permission_denied)
++            {
++                // The pinned parent handle may deny the namespace exchange
++                // before the test can perform it. That is a valid defense:
++                // the approved directory and its neighbor must remain intact.
++                check(fs::is_directory(parent) && fs::is_directory(path)
++                    && read_fixture_file(parent / "neighbor") == "retain",
++                    "denied parent exchange changed the directory or its neighbor");
++                check(!session.journal()->progress()[0].result
++                    && !session.journal()->progress()[0].removal,
++                    "denied parent exchange unexpectedly advanced the journal");
++                continue;
++            }
++            if (rename_error)
++                throw fs::filesystem_error("cannot move parent for directory-removal race test",
++                    parent, displaced_parent, rename_error);
+             fs::create_directory(parent);
+-            fs::rename(temp.staging() / "old-parent" / "old", path);
++            fs::rename(displaced_parent / "old", path);
+             rejects<std::exception>([&] { session.remove_empty_directory(operation); });
+             check(fs::is_directory(path), "directory removal ignored parent exchange");
+             continue;
+@@ -2817,6 +2892,19 @@ int main(int argc, char* argv[])
+ #if defined(__linux__) || defined(_WIN32)
+     const auto command = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+ #ifdef _WIN32
++    if (command == "--secure-coordinator")
++    {
++        try
++        {
++            secure_test_coordinator(L"coord");
++            return 0;
++        }
++        catch (const std::exception& error)
++        {
++            std::cerr << error.what() << '\n';
++            return 1;
++        }
++    }
+     if (command == "--conflict-foreign-target")
+         return MoveFileExW(L"note", L"../staging/original", 0)
+             && MoveFileExW(L"../staging/foreign", L"note", 0) ? 0 : 1;
+diff --git a/tests/sync_cli_tests.cmake b/tests/sync_cli_tests.cmake
+index 7113ee5..306a8d9 100644
+--- a/tests/sync_cli_tests.cmake
++++ b/tests/sync_cli_tests.cmake
+@@ -13,6 +13,16 @@ set(pair aa000000000000000000000000000000)
+ function(layout name)
+     file(MAKE_DIRECTORY "${fixture}/${name}/left/sub" "${fixture}/${name}/right/sub"
+         "${fixture}/${name}/store" "${fixture}/${name}/coord")
++    if(WIN32)
++        execute_process(COMMAND "${EXECUTION_FIXTURE}" --secure-coordinator
++            WORKING_DIRECTORY "${fixture}/${name}"
++            RESULT_VARIABLE secure_code
++            OUTPUT_VARIABLE secure_stdout
++            ERROR_VARIABLE secure_stderr)
++        if(NOT "${secure_code}" STREQUAL "0")
++            message(FATAL_ERROR "Could not secure coordinator fixture '${name}': ${secure_stdout}\n${secure_stderr}")
++        endif()
++    endif()
+ endfunction()
+ 
+ function(run_cli name input expected)
