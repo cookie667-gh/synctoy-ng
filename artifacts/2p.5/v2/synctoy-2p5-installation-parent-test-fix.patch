@@ -1,0 +1,18 @@
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index 0965fb8..14991b7 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -1194,9 +1194,10 @@ void test_installation_parent_exchange()
+     const auto error = rejects<std::system_error>([&] { (void)session.install_new_file(prepared); });
+     check(error.code().value() == ERROR_SHARING_VIOLATION, "NTFS did not report the conflicting DELETE handle");
+     const auto& op = session.journal()->progress().front();
+-    check(session.recovery_required() && op.installation->events.back() == InstallationEvent::validation_failed
+-        && !fs::exists(temp.right_root() / "note") && fs::exists(temp.right_root() / fs::path(stage.path.back())),
+-        "competing NTFS directory handle reached installation");
++    check(!session.recovery_required() && !op.installation
++        && !fs::exists(temp.right_root() / "note")
++        && fs::exists(temp.right_root() / fs::path(stage.path.back())),
++        "competing NTFS directory handle did not block installation before its intent");
+ #else
+     rejects<ExecutionJournalError>([&]
+     {
