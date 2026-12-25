@@ -1975,6 +1975,24 @@ std::unique_ptr<ExecutionJournal> read_execution_journal(const Handle& directory
     }
 }
 
+#ifdef _WIN32
+void reject_orphan_conflict_copies(const Handle& directory)
+{
+    constexpr std::wstring_view prefix = L".synctoy-conflict-";
+    for (const auto& entry : live_children(directory))
+    {
+        const auto& name = entry.native();
+        if (name.size() >= prefix.size()
+            && CompareStringOrdinal(name.data(), static_cast<int>(prefix.size()),
+                prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL)
+        {
+            throw ExecutionJournalError(
+                "an unresolved conflict copy exists without its execution journal; manual resolution is required");
+        }
+    }
+}
+#endif
+
 void persist_execution_journal(const Handle& directory, const ExecutionJournal& journal, bool replace,
     const fs::path& name = fs::path(journal_name))
 {
@@ -2341,7 +2359,12 @@ struct ExecutionJournalSession::Impl
             (void)verify_roots(*approval);
         }
         if (recovery_only && !open_live_object(coordinator, fs::path(journal_name)))
+        {
+#ifdef _WIN32
+            reject_orphan_conflict_copies(coordinator);
+#endif
             return;
+        }
 #ifdef _WIN32
         coordinator_lock = lock_local_file(coordinator, L"EXECUTION.lock", false, recovery_only);
         store_lock = lock_local_file(store, L"PUBLISH.lock", false, recovery_only);
@@ -2350,6 +2373,10 @@ struct ExecutionJournalSession::Impl
         store_lock = lock_local_file(store, "PUBLISH.lock", false, nullptr, recovery_only);
 #endif
         current = read_execution_journal(coordinator);
+#ifdef _WIN32
+        if (!current)
+            reject_orphan_conflict_copies(coordinator);
+#endif
         recovery = current && !current->terminal();
         if (recovery && current->approval().binding().store != identity)
             throw ExecutionJournalError("unfinished execution journal belongs to a different store");
@@ -2386,13 +2413,19 @@ struct ExecutionJournalSession::Impl
     std::vector<Handle> protect_conflict_directory() const
     {
         auto guards = open_store_chain(coordinator_path, DirectorySharing::deny_rename);
-        if (guards.empty() || !same_live_object(guards.back(), coordinator))
+        if (guards.size() < 2 || !same_live_object(guards.back(), coordinator))
             throw ExecutionJournalError("conflict coordinator no longer matches the execution directory");
         check_local_ntfs(guards.back());
-        const Handle security_handle(ReOpenFile(guards.back().get(), READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+
+        // ReOpenFile requires a handle originating from CreateFile. The pinned
+        // coordinator chain was opened with NtCreateFile, so reopen the final
+        // component relative to its already-pinned parent instead.
+        DWORD open_error = ERROR_SUCCESS;
+        const Handle security_handle(open_windows_relative(guards[guards.size() - 2],
+            coordinator_path.filename(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+            windows_directory_sharing(DirectorySharing::deny_rename), nt_open_existing, open_error));
         if (!security_handle)
-            windows_error("cannot read conflict coordinator security");
+            windows_error("cannot read conflict coordinator security", open_error);
         if (!same_live_object(security_handle, coordinator))
             throw ExecutionJournalError("conflict coordinator identity changed");
 

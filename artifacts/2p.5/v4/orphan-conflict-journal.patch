@@ -1,0 +1,91 @@
+diff --git a/src/snapshot_store.cpp b/src/snapshot_store.cpp
+--- a/src/snapshot_store.cpp
++++ b/src/snapshot_store.cpp
+@@ -1974,6 +1974,24 @@ std::unique_ptr<ExecutionJournal> read_execution_journal(const Handle& directory, const fs::path& name = fs::path(journal_name))
+     }
+ }
+ 
++#ifdef _WIN32
++void reject_orphan_conflict_copies(const Handle& directory)
++{
++    constexpr std::wstring_view prefix = L".synctoy-conflict-";
++    for (const auto& entry : live_children(directory))
++    {
++        const auto& name = entry.native();
++        if (name.size() >= prefix.size()
++            && CompareStringOrdinal(name.data(), static_cast<int>(prefix.size()),
++                prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL)
++        {
++            throw ExecutionJournalError(
++                "an unresolved conflict copy exists without its execution journal; manual resolution is required");
++        }
++    }
++}
++#endif
++
+ void persist_execution_journal(const Handle& directory, const ExecutionJournal& journal, bool replace,
+     const fs::path& name = fs::path(journal_name))
+ {
+@@ -2343,3 +2361,8 @@ struct ExecutionJournalSession::Impl
+-        if (recovery_only && !open_live_object(coordinator, fs::path(journal_name)))
+-            return;
++        if (recovery_only && !open_live_object(coordinator, fs::path(journal_name)))
++        {
++#ifdef _WIN32
++            reject_orphan_conflict_copies(coordinator);
++#endif
++            return;
++        }
+ #ifdef _WIN32
+@@ -2351,5 +2374,9 @@ struct ExecutionJournalSession::Impl
+ #endif
+         current = read_execution_journal(coordinator);
++#ifdef _WIN32
++        if (!current)
++            reject_orphan_conflict_copies(coordinator);
++#endif
+         recovery = current && !current->terminal();
+         if (recovery && current->approval().binding().store != identity)
+             throw ExecutionJournalError("unfinished execution journal belongs to a different store");
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -1880,4 +1880,28 @@ void test_ntfs_conflict_preserves_foreign_identity()
+         "conflict preservation changed the target, original, or baseline");
+ }
+ 
++void test_ntfs_orphan_conflict_copy_blocks_new_run()
++{
++    Fixture temp(false);
++    const auto name = detail::ConflictStaging::name(run);
++    const auto orphan = temp.coordinator() / fs::path(name);
++    constexpr std::string_view evidence = "unresolved conflict evidence";
++    Fixture::write(orphan, evidence);
++    const auto original = inspect_execution_object(temp.coordinator(), {name});
++
++    const auto error = rejects<ExecutionJournalError>([&]
++    {
++        ExecutionJournalSession session(temp.coordinator(), temp.store());
++    });
++    const auto recovery_error = rejects<ExecutionJournalError>([&]
++    {
++        ExecutionJournalSession session(temp.coordinator(), temp.store(), ExecutionSessionMode::recovery_only);
++    });
++    check(std::string_view(error.what()).find("unresolved conflict copy") != std::string_view::npos
++        && std::string_view(recovery_error.what()).find("unresolved conflict copy") != std::string_view::npos
++        && fs::exists(orphan) && inspect_execution_object(temp.coordinator(), {name}) == original
++        && read_fixture_file(orphan) == evidence && !fs::exists(temp.journal()),
++        "a missing journal allowed a new run or changed the orphan conflict evidence");
++}
++
+ #endif
+@@ -2934,6 +2958,8 @@ int main(int argc, char* argv[])
+             test_ntfs_rename_share_modes();
+             std::cout << "PASS: native NTFS replacement share modes\n";
+             test_ntfs_conflict_preserves_foreign_identity();
+             std::cout << "PASS: Stage A foreign same-content target, conflict copy and unchanged baseline\n";
++            test_ntfs_orphan_conflict_copy_blocks_new_run();
++            std::cout << "PASS: orphan NTFS conflict copy blocks a new run without modifying evidence\n";
+             return 0;
+         }
+*** End Patch
