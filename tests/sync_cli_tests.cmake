@@ -13,6 +13,16 @@ set(pair aa000000000000000000000000000000)
 function(layout name)
     file(MAKE_DIRECTORY "${fixture}/${name}/left/sub" "${fixture}/${name}/right/sub"
         "${fixture}/${name}/store" "${fixture}/${name}/coord")
+    if(WIN32)
+        execute_process(COMMAND "${EXECUTION_FIXTURE}" --secure-coordinator
+            WORKING_DIRECTORY "${fixture}/${name}"
+            RESULT_VARIABLE secure_code
+            OUTPUT_VARIABLE secure_stdout
+            ERROR_VARIABLE secure_stderr)
+        if(NOT "${secure_code}" STREQUAL "0")
+            message(FATAL_ERROR "Could not secure coordinator fixture '${name}': ${secure_stdout}\n${secure_stderr}")
+        endif()
+    endif()
 endfunction()
 
 function(run_cli name input expected)

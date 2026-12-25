@@ -2386,13 +2386,19 @@ struct ExecutionJournalSession::Impl
     std::vector<Handle> protect_conflict_directory() const
     {
         auto guards = open_store_chain(coordinator_path, DirectorySharing::deny_rename);
-        if (guards.empty() || !same_live_object(guards.back(), coordinator))
+        if (guards.size() < 2 || !same_live_object(guards.back(), coordinator))
             throw ExecutionJournalError("conflict coordinator no longer matches the execution directory");
         check_local_ntfs(guards.back());
-        const Handle security_handle(ReOpenFile(guards.back().get(), READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+
+        // ReOpenFile requires a handle originating from CreateFile. The pinned
+        // coordinator chain was opened with NtCreateFile, so reopen the final
+        // component relative to its already-pinned parent instead.
+        DWORD open_error = ERROR_SUCCESS;
+        const Handle security_handle(open_windows_relative(guards[guards.size() - 2],
+            coordinator_path.filename(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+            windows_directory_sharing(DirectorySharing::deny_rename), nt_open_existing, open_error));
         if (!security_handle)
-            windows_error("cannot read conflict coordinator security");
+            windows_error("cannot read conflict coordinator security", open_error);
         if (!same_live_object(security_handle, coordinator))
             throw ExecutionJournalError("conflict coordinator identity changed");
 
