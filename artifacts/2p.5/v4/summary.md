@@ -23,3 +23,22 @@ Ergebnis vom Nutzer bestätigt.
 
 Patch-SHA256:
 `0c77c18f679ba9716c6b95b4de54c3a6dce909fbfae29997c168f8d561ea75fe`
+
+## Native Windows-Verifikation
+
+Umgebung: Windows / NTFS, CMake-Build `build-ntfs`.
+UNC-Testziel: `\\192.168.178.22\share`
+
+Vollständiger CTest-Lauf:
+- 9 von 9 Tests bestanden
+- 0 fehlgeschlagen
+- 0 übersprungen
+- Laufzeit: 21,58 Sekunden
+
+Insbesondere:
+- `execution_journal_tests`: Passed
+- `ntfs_replacement_regression_tests`: Passed
+- `snapshot_store_tests`: Passed
+- `snapshot_store_unc_tests`: Passed
+
+Der UNC/SMB-Test wurde mit gesetztem `SYNCTOY_TEST_UNC_STORE_ROOT` tatsächlich ausgeführt und bestanden.
