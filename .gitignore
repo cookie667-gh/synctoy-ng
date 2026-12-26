@@ -12,3 +12,6 @@ cmake-build-*/
 *.obj
 *.pdb
 *.ilk
+
+# Local development runner reports and builds
+/out/dev-runner/
