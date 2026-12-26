@@ -1,0 +1,475 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 70cb1ac..9749f8c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -98,7 +98,12 @@ if(BUILD_TESTING)
+             "-DEXECUTION_FIXTURE=$<TARGET_FILE:synctoy-execution-journal-tests>"
+             "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sync_cli_tests.cmake")
+-        set_tests_properties(sync_cli_tests PROPERTIES TIMEOUT 30)
++        if(WIN32)
++            # The NTFS conflict matrix starts a separate process at each checkpoint.
++            set_tests_properties(sync_cli_tests PROPERTIES TIMEOUT 120)
++        else()
++            set_tests_properties(sync_cli_tests PROPERTIES TIMEOUT 30)
++        endif()
+     endif()
+ 
+     add_executable(synctoy-snapshot-store-tests tests/snapshot_store_tests.cpp)
+diff --git a/src/execution_staging.h b/src/execution_staging.h
+index bd68bf7..1b77493 100644
+--- a/src/execution_staging.h
++++ b/src/execution_staging.h
+@@ -20,12 +20,20 @@ struct ExecutionStaging
+                                   InstallationFault fault = nullptr);
+ };
+ 
+-// Test hook runs after data has been verified and flushed and before the
+-// ready receipt, so a process exit leaves a journaled object to reconcile.
++enum class ConflictCheckpoint {
++    journal_started, reserved, file_created, created, flushed, stage_ready,
++    recovery_attempt, recovery_flushed, recovery_stage_ready
++};
++using ConflictFault = void (*)(ConflictCheckpoint) noexcept;
++
++// Internal checkpoints only. Production entry points use no fault callbacks.
+ struct ConflictStaging
+ {
+     static std::u8string name(const ExecutionRunId& run);
+-    static void preserve(ExecutionJournalSession& session, void (*flushed)() noexcept = nullptr);
++    static void preserve(ExecutionJournalSession& session, ConflictFault fault = nullptr,
++                         StagingFault staging_fault = nullptr);
++    static void confirm(ExecutionJournalSession& session, const ExecutionRecoveryAssessment& confirmed,
++                        ConflictFault fault);
+ };
+ 
+ } // namespace synctoy::detail
+diff --git a/src/snapshot_store.cpp b/src/snapshot_store.cpp
+index b61b8c6..bf0106f 100644
+--- a/src/snapshot_store.cpp
++++ b/src/snapshot_store.cpp
+@@ -3286,7 +3286,8 @@ void ExecutionJournalSession::verify_operation(std::size_t operation) const
+     (void)prepare_operation(operation);
+ }
+ 
+-void detail::ConflictStaging::preserve(ExecutionJournalSession& session, void (*flushed)() noexcept)
++void detail::ConflictStaging::preserve(ExecutionJournalSession& session,
++    ConflictFault fault, StagingFault staging_fault)
+ {
+ #ifdef _WIN32
+     auto& owner = *session.impl_;
+@@ -3299,8 +3300,12 @@ void detail::ConflictStaging::preserve(ExecutionJournalSession& session, void (*
+     const auto guards = owner.protect_conflict_directory();
+     const auto roots = owner.verify_roots(owner.current->approval().binding());
+     const auto& parent = guards.back();
++    if (fault)
++        fault(ConflictCheckpoint::journal_started);
+     auto record = owner.observe_replacement_target(roots[target_index(operation)].handle);
+     owner.save_conflict(record);
++    if (fault)
++        fault(ConflictCheckpoint::reserved);
+     Handle stage;
+     const auto failed = [&](std::optional<std::uint32_t> error)
+     {
+@@ -3320,13 +3325,17 @@ void detail::ConflictStaging::preserve(ExecutionJournalSession& session, void (*
+     catch (const std::system_error& error) { failed(static_cast<std::uint32_t>(error.code().value())); throw; }
+     catch (const std::exception&) { failed({}); throw; }
+ 
++    if (fault)
++        fault(ConflictCheckpoint::file_created);
+     record.object = directory_identity(stage);
+     record.state = ConflictCopyState::created;
+     owner.save_conflict(record);
++    if (fault)
++        fault(ConflictCheckpoint::created);
+     try
+     {
+         require_single_file_link(stage);
+-        write_execution_stage(parent, source.data, stage, owner.conflict_content(), nullptr, false);
++        write_execution_stage(parent, source.data, stage, owner.conflict_content(), staging_fault, false);
+         require_plain_ntfs_data(stage);
+         const auto named = open_live_object(parent, fs::path(record.name));
+         if (!named || !same_live_object(named, stage))
+@@ -3334,15 +3343,18 @@ void detail::ConflictStaging::preserve(ExecutionJournalSession& session, void (*
+     }
+     catch (const std::system_error& error) { failed(static_cast<std::uint32_t>(error.code().value())); throw; }
+     catch (const std::exception&) { failed({}); throw; }
+-    if (flushed)
+-        flushed();
++    if (fault)
++        fault(ConflictCheckpoint::flushed);
+     record.state = ConflictCopyState::stage_ready;
+     owner.save_conflict(record);
++    if (fault)
++        fault(ConflictCheckpoint::stage_ready);
+     record.state = ConflictCopyState::secured;
+     owner.save_conflict(record);
+ #else
+     (void)session;
+-    (void)flushed;
++    (void)fault;
++    (void)staging_fault;
+     throw ExecutionJournalError("conflict preservation requires local Windows NTFS");
+ #endif
+ }
+@@ -3353,10 +3365,17 @@ void ExecutionJournalSession::preserve_replacement_conflict()
+ }
+ 
+ void ExecutionJournalSession::confirm_conflict_copy(const ExecutionRecoveryAssessment& confirmed)
++{
++    detail::ConflictStaging::confirm(*this, confirmed, nullptr);
++}
++
++void detail::ConflictStaging::confirm(ExecutionJournalSession& session,
++    const ExecutionRecoveryAssessment& confirmed, ConflictFault fault)
+ {
+ #ifdef _WIN32
++    auto& impl_ = session.impl_;
+     impl_->require_reconcilable(confirmed.run_id);
+-    const auto actual = assess_recovery();
++    const auto actual = session.assess_recovery();
+     if (actual != confirmed || actual.disposition != RecoveryDisposition::confirm_conflict_copy)
+         throw ExecutionJournalError("conflict recovery is no longer available with the approved evidence");
+     const auto guards = impl_->protect_conflict_directory();
+@@ -3365,18 +3384,26 @@ void ExecutionJournalSession::confirm_conflict_copy(const ExecutionRecoveryAsses
+     auto started = std::make_unique<ExecutionJournal>(*impl_->current);
+     started->record_recovery_attempt();
+     impl_->persist(std::move(started));
++    if (fault)
++        fault(ConflictCheckpoint::recovery_attempt);
+     if (record.state == ConflictCopyState::created)
+     {
+         if (!FlushFileBuffers(file.get()))
+             windows_error("cannot confirm durable conflict copy data");
++        if (fault)
++            fault(ConflictCheckpoint::recovery_flushed);
+         record.state = ConflictCopyState::stage_ready;
+         impl_->save_conflict(record);
++        if (fault)
++            fault(ConflictCheckpoint::recovery_stage_ready);
+     }
+     record.state = ConflictCopyState::secured;
+     record.recovered = true;
+     impl_->save_conflict(record);
+ #else
++    (void)session;
+     (void)confirmed;
++    (void)fault;
+     throw ExecutionJournalError("conflict recovery requires local Windows NTFS");
+ #endif
+ }
+@@ -4665,7 +4692,7 @@ RecoveryArtifact detail::ExecutionStaging::prepare(ExecutionJournalSession&, Pre
+     throw ExecutionJournalError("local execution staging is unavailable on this platform");
+ }
+ 
+-void detail::ConflictStaging::preserve(ExecutionJournalSession&, void (*)() noexcept)
++void detail::ConflictStaging::preserve(ExecutionJournalSession&, ConflictFault, StagingFault)
+ {
+     throw ExecutionJournalError("conflict preservation requires local Windows NTFS");
+ }
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index 822e1d4..e29a04c 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -2932,17 +2932,95 @@ int main(int argc, char* argv[])
+     if (command == "--conflict-foreign-target")
+         return MoveFileExW(L"note", L"../staging/original", 0)
+             && MoveFileExW(L"../staging/foreign", L"note", 0) ? 0 : 1;
+-    if (command == "--conflict-copy-crash")
++    if (command.starts_with("--conflict-copy-crash=") || command == "--conflict-copy-crash"
++        || command.starts_with("--conflict-recovery-crash=")
++        || command.starts_with("--conflict-file-id=") || command == "--conflict-journal-state")
+     {
+         try
+         {
++            if (command.starts_with("--conflict-file-id="))
++            {
++                const fs::path file_path(command.substr(command.find('=') + 1));
++                const auto parent = file_path.has_parent_path() ? file_path.parent_path() : fs::path(".");
++                const auto id = inspect_execution_object(parent, {file_path.filename().u8string()}).identity;
++                std::cout << id.volume;
++                for (auto byte : id.object)
++                    std::cout << ':' << static_cast<unsigned>(byte);
++                std::cout << '\n';
++                return 0;
++            }
++            if (command == "--conflict-journal-state")
++            {
++                ExecutionJournalSession session("coord", "store", ExecutionSessionMode::recovery_only);
++                const auto* journal = session.journal();
++                check(journal && journal->run_id() == another_run && !journal->terminal(),
++                    "expected an open conflict journal");
++                const auto& copy = journal->conflict();
++                constexpr std::string_view states[]{"reserved", "created", "stage_ready", "secured", "failed"};
++                std::cout << (copy ? states[static_cast<std::size_t>(copy->state)] : "no-record")
++                          << ':' << journal->recovery_attempts() << '\n';
++                return 0;
++            }
++
++            using detail::ConflictCheckpoint;
++            static auto checkpoint = ConflictCheckpoint::flushed;
++            const auto crash = [](ConflictCheckpoint observed) noexcept
++            {
++                if (observed == checkpoint)
++                    std::_Exit(73);
++            };
++            const auto phase = command == "--conflict-copy-crash" ? std::string_view("flushed")
++                : command.substr(command.find('=') + 1);
++            if (command.starts_with("--conflict-recovery-crash="))
++            {
++                if (phase == "attempt")
++                    checkpoint = ConflictCheckpoint::recovery_attempt;
++                else if (phase == "flush")
++                    checkpoint = ConflictCheckpoint::recovery_flushed;
++                else if (phase == "ready")
++                    checkpoint = ConflictCheckpoint::recovery_stage_ready;
++                else
++                    throw std::runtime_error("unknown conflict recovery crash phase");
++                ExecutionJournalSession session("coord", "store", ExecutionSessionMode::recovery_only);
++                detail::ConflictStaging::confirm(session, session.assess_recovery(), crash);
++                return 3;
++            }
++
++            detail::StagingFault staging_fault = nullptr;
++            if (phase == "journal")
++                checkpoint = ConflictCheckpoint::journal_started;
++            else if (phase == "reserved")
++                checkpoint = ConflictCheckpoint::reserved;
++            else if (phase == "file")
++                checkpoint = ConflictCheckpoint::file_created;
++            else if (phase == "created")
++                checkpoint = ConflictCheckpoint::created;
++            else if (phase == "partial")
++                staging_fault = [](detail::StagingCheckpoint observed) noexcept -> std::error_code
++                {
++                    if (observed == detail::StagingCheckpoint::written)
++                        std::_Exit(73);
++                    return {};
++                };
++            else if (phase == "flushed")
++                checkpoint = ConflictCheckpoint::flushed;
++            else if (phase == "ready")
++                checkpoint = ConflictCheckpoint::stage_ready;
++            else
++                throw std::runtime_error("unknown conflict staging crash phase");
++
+             const SyncPair configured{pair.id, {u8"left", u8"l"}, {u8"right", u8"r"}};
+             const auto baseline = SnapshotStore("store").load_latest(configured);
+             const auto plan = detail::approve_installations("coord", "store", configured, SyncMode::echo,
+                 baseline, scan_directory("left"), scan_directory("right"));
+             ExecutionJournalSession session("coord", "store", plan.approval.binding(), plan.coordinator);
+             session.start(another_run, plan.approval);
+-            detail::ConflictStaging::preserve(session, []() noexcept { std::_Exit(73); });
++            if (fs::exists("foreign-target"))
++            {
++                fs::rename("right/first.txt", "original-target");
++                fs::rename("foreign-target", "right/first.txt");
++            }
++            detail::ConflictStaging::preserve(session, crash, staging_fault);
+             return 3;
+         }
+         catch (const std::exception& error)
+diff --git a/tests/sync_cli_tests.cmake b/tests/sync_cli_tests.cmake
+index 306a8d9..fe57b9d 100644
+--- a/tests/sync_cli_tests.cmake
++++ b/tests/sync_cli_tests.cmake
+@@ -452,40 +452,165 @@ endif()
+ string(REPEAT "00" 15 remaining_pair_bytes)
+ set(replacement_fixture_pair "09${remaining_pair_bytes}")
+ if(CMAKE_HOST_WIN32)
+-    layout(conflict-copy-crash)
+-    file(WRITE "${fixture}/conflict-copy-crash/left/first.txt" "old contents")
+-    run_cli(conflict-copy-crash yes 0 sync echo store "${replacement_fixture_pair}" left l right r coord)
+-    file(SHA256 "${fixture}/conflict-copy-crash/store/CURRENT" marker_before_crash)
+-    file(WRITE "${fixture}/conflict-copy-crash/left/first.txt" "new conflict bytes")
+-    execute_process(COMMAND "${EXECUTION_FIXTURE}" --conflict-copy-crash
+-        WORKING_DIRECTORY "${fixture}/conflict-copy-crash" RESULT_VARIABLE crash)
+-    if(NOT crash STREQUAL "73")
+-        message(FATAL_ERROR "Process did not exit after conflict-copy flush: ${crash}")
+-    endif()
+-    file(GLOB copy "${fixture}/conflict-copy-crash/coord/.synctoy-conflict-*")
+-    list(LENGTH copy copies)
+-    if(NOT copies EQUAL 1)
+-        message(FATAL_ERROR "Expected exactly one conflict artifact after the crash")
+-    endif()
+-    run_cli(conflict-copy-crash eof 0 recover store coord)
+-    expect_text("Eligible to confirm the conflict copy")
+-    # An independently created copy with the same bytes must not be accepted.
+-    file(RENAME "${copy}" "${fixture}/conflict-copy-crash/original-artifact")
+-    file(WRITE "${copy}" "new conflict bytes")
+-    run_cli(conflict-copy-crash yes 5 recover store coord --resume)
+-    expect_text("unexpected identity or content")
+-    file(RENAME "${copy}" "${fixture}/conflict-copy-crash/foreign-artifact")
+-    file(RENAME "${fixture}/conflict-copy-crash/original-artifact" "${copy}")
+-    run_cli(conflict-copy-crash yes 5 recover store coord --resume)
+-    expect_text("Conflict copy verified and secured")
+-    file(READ "${copy}" saved)
+-    file(READ "${fixture}/conflict-copy-crash/right/first.txt" original)
+-    file(SHA256 "${fixture}/conflict-copy-crash/store/CURRENT" marker_after_crash)
+-    if(NOT saved STREQUAL "new conflict bytes" OR NOT original STREQUAL "old contents"
+-        OR NOT marker_before_crash STREQUAL marker_after_crash)
+-        message(FATAL_ERROR "Conflict recovery changed source evidence, target, or CURRENT")
+-    endif()
+-    require_absent(conflict-copy-crash/store/snapshot-00000000000000000002.bin)
++    function(conflict_fixture name command expected)
++        execute_process(COMMAND "${EXECUTION_FIXTURE}" "${command}"
++            WORKING_DIRECTORY "${fixture}/${name}" RESULT_VARIABLE code
++            OUTPUT_VARIABLE result ERROR_VARIABLE error OUTPUT_STRIP_TRAILING_WHITESPACE)
++        if(NOT "${code}" STREQUAL "${expected}")
++            message(FATAL_ERROR "${name}: ${command} expected ${expected}, got ${code}\n${result}\n${error}")
++        endif()
++        set(conflict_result "${result}" PARENT_SCOPE)
++    endfunction()
++
++    foreach(phase IN ITEMS journal reserved file created partial flushed ready recovery-attempt recovery-flush recovery-ready)
++        set(name "conflict-copy-crash-${phase}")
++        layout("${name}")
++        set(root "${fixture}/${name}")
++        file(WRITE "${root}/left/first.txt" "old contents")
++        run_cli("${name}" yes 0 sync echo store "${replacement_fixture_pair}" left l right r coord)
++        set(baseline "${root}/store/snapshot-00000000000000000001.bin")
++        file(SHA256 "${root}/store/CURRENT" marker_before)
++        file(SHA256 "${baseline}" baseline_before)
++
++        # The child moves this independent, byte-identical object to the target
++        # only after the replacement approval has been journaled.
++        file(WRITE "${root}/foreign-target" "old contents")
++        conflict_fixture("${name}" "--conflict-file-id=foreign-target" 0)
++        set(foreign_id "${conflict_result}")
++        conflict_fixture("${name}" "--conflict-file-id=right/first.txt" 0)
++        set(original_id "${conflict_result}")
++        if(foreign_id STREQUAL original_id)
++            message(FATAL_ERROR "${name}: fixture target objects share an identity")
++        endif()
++
++        # Larger than a staging write buffer, so the first write is necessarily partial.
++        string(REPEAT "new conflict bytes" 5000 incoming)
++        file(WRITE "${root}/left/first.txt" "${incoming}")
++        set(attempts 0)
++        if(phase MATCHES "^recovery-(.+)$")
++            set(recovery_phase "${CMAKE_MATCH_1}")
++            conflict_fixture("${name}" "--conflict-copy-crash=flushed" 73)
++            conflict_fixture("${name}" "--conflict-recovery-crash=${recovery_phase}" 73)
++            set(attempts 1)
++        else()
++            conflict_fixture("${name}" "--conflict-copy-crash=${phase}" 73)
++        endif()
++
++        set(expected_state created)
++        if(phase STREQUAL "journal")
++            set(expected_state no-record)
++        elseif(phase MATCHES "^(reserved|file)$")
++            set(expected_state reserved)
++        elseif(phase MATCHES "^(ready|recovery-ready)$")
++            set(expected_state stage_ready)
++        endif()
++        conflict_fixture("${name}" "--conflict-journal-state" 0)
++        if(NOT conflict_result STREQUAL "${expected_state}:${attempts}")
++            message(FATAL_ERROR "${name}: unexpected restart journal ${conflict_result}")
++        endif()
++
++        file(GLOB copy "${root}/coord/.synctoy-conflict-*")
++        list(LENGTH copy copies)
++        if(phase MATCHES "^(journal|reserved)$")
++            if(NOT copies EQUAL 0)
++                message(FATAL_ERROR "${name}: unexpected copy before fault")
++            endif()
++        else()
++            if(NOT copies EQUAL 1)
++                message(FATAL_ERROR "${name}: expected exactly one conflict copy")
++            endif()
++            file(SIZE "${copy}" copy_size)
++            file(SHA256 "${copy}" copy_before)
++            get_filename_component(copy_name "${copy}" NAME)
++            conflict_fixture("${name}" "--conflict-file-id=coord/${copy_name}" 0)
++            set(copy_id "${conflict_result}")
++            string(LENGTH "${incoming}" incoming_size)
++            if(phase MATCHES "^(file|created)$" AND NOT copy_size EQUAL 0)
++                message(FATAL_ERROR "${name}: copy was expected to be empty")
++            elseif(phase STREQUAL "partial" AND (copy_size LESS 1 OR copy_size GREATER_EQUAL incoming_size))
++                message(FATAL_ERROR "${name}: expected partially written copy, got ${copy_size} bytes")
++            endif()
++        endif()
++
++        file(SHA256 "${root}/store/CURRENT" marker_at_crash)
++        file(SHA256 "${baseline}" baseline_at_crash)
++        if(NOT marker_at_crash STREQUAL marker_before OR NOT baseline_at_crash STREQUAL baseline_before)
++            message(FATAL_ERROR "${name}: crash changed the baseline before recovery")
++        endif()
++        require_absent("${name}/store/snapshot-00000000000000000002.bin")
++
++        if(phase MATCHES "^(journal|reserved|file|created|partial)$")
++            file(SHA256 "${root}/coord/EXECUTION.journal" journal_before)
++            run_cli("${name}" yes 5 recover store coord --resume)
++            expect_text("Recovery blocked:")
++            file(SHA256 "${root}/coord/EXECUTION.journal" journal_after)
++            if(NOT journal_after STREQUAL journal_before)
++                message(FATAL_ERROR "${name}: blocked recovery mutated the journal")
++            endif()
++        else()
++            run_cli("${name}" eof 0 recover store coord)
++            expect_text("Eligible to confirm the conflict copy")
++            if(phase STREQUAL "flushed")
++                # Reject both an independent equal-content file and a content
++                # change to the original object, then restore the approved data.
++                file(RENAME "${copy}" "${root}/original-artifact")
++                file(WRITE "${copy}" "${incoming}")
++                run_cli("${name}" yes 5 recover store coord --resume)
++                expect_text("unexpected identity or content")
++                file(RENAME "${copy}" "${root}/foreign-artifact")
++                file(RENAME "${root}/original-artifact" "${copy}")
++                file(WRITE "${copy}" "changed bytes")
++                run_cli("${name}" yes 5 recover store coord --resume)
++                expect_text("Recovery blocked:")
++                file(WRITE "${copy}" "${incoming}")
++            endif()
++            run_cli("${name}" yes 5 recover store coord --resume)
++            expect_text("Conflict copy verified and secured")
++            math(EXPR attempts "${attempts}+1")
++            conflict_fixture("${name}" "--conflict-journal-state" 0)
++            if(NOT conflict_result STREQUAL "secured:${attempts}")
++                message(FATAL_ERROR "${name}: unexpected secured journal ${conflict_result}")
++            endif()
++            file(READ "${copy}" saved)
++            if(NOT saved STREQUAL incoming)
++                message(FATAL_ERROR "${name}: recovery changed the conflict copy")
++            endif()
++            file(SHA256 "${root}/coord/EXECUTION.journal" secured_before)
++            run_cli("${name}" yes 5 recover store coord --resume)
++            expect_text("manual resolution is required")
++            file(SHA256 "${root}/coord/EXECUTION.journal" secured_after)
++            if(NOT secured_after STREQUAL secured_before)
++                message(FATAL_ERROR "${name}: repeated recovery modified the secured journal")
++            endif()
++        endif()
++
++        file(GLOB remaining_copies "${root}/coord/.synctoy-conflict-*")
++        if(NOT remaining_copies STREQUAL copy)
++            message(FATAL_ERROR "${name}: recovery changed the conflict artifact set")
++        endif()
++        if(copies EQUAL 1)
++            file(SHA256 "${copy}" copy_after)
++            conflict_fixture("${name}" "--conflict-file-id=coord/${copy_name}" 0)
++            if(NOT copy_after STREQUAL copy_before OR NOT conflict_result STREQUAL copy_id)
++                message(FATAL_ERROR "${name}: recovery changed the conflict artifact content or identity")
++            endif()
++        endif()
++
++        conflict_fixture("${name}" "--conflict-file-id=right/first.txt" 0)
++        if(NOT conflict_result STREQUAL foreign_id)
++            message(FATAL_ERROR "${name}: target identity changed")
++        endif()
++        conflict_fixture("${name}" "--conflict-file-id=original-target" 0)
++        file(READ "${root}/right/first.txt" target)
++        file(SHA256 "${root}/store/CURRENT" marker_after)
++        file(SHA256 "${baseline}" baseline_after)
++        if(NOT conflict_result STREQUAL original_id OR NOT target STREQUAL "old contents"
++            OR NOT marker_after STREQUAL marker_before OR NOT baseline_after STREQUAL baseline_before)
++            message(FATAL_ERROR "${name}: recovery changed the original, target content, CURRENT or baseline")
++        endif()
++        require_absent("${name}/store/snapshot-00000000000000000002.bin")
++        message(STATUS "PASS: NTFS conflict recovery checkpoint ${phase}")
++    endforeach()
+     message(STATUS "PASS: Stage A crash after flush, artifact ID verification, and unchanged baseline")
+ else()
+ foreach(phase IN ITEMS before after)
