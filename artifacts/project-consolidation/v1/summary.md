@@ -8,7 +8,7 @@ Stand: 2026-12-26. `git fetch origin` aktualisierte `origin/codex/2c1-unc-smb-te
 - Development Runner V2 und Entwicklungs-/Ergebnisdokumentation.
 - 2n.6-, 2n.7-, 2p.5- und Entwicklungsplan-Artefakte aus dem Quellstand; identische Dateien waren bereits auf dem aktualisierten Integrationsbranch vorhanden.
 - Lokale Ergänzungen in `README.md`, `docs/snapshot-format.md`, `docs/snapshot-store.md` und `docs/development-runner.md`.
-- `.gitignore` enthält `build*/` und `/out/dev-runner/`.
+- `.gitignore` ignoriert Build-Ausgaben, lokale Runner-Berichte, Sicherungen und generierte Root-Logs. Die Konsolidierungsprotokolle unter `artifacts/project-consolidation/v1/logs/` bleiben lokal und werden nicht veröffentlicht.
 
 ## Sicherung lokaler Änderungen
 
@@ -59,6 +59,21 @@ Buildwarnungen: je Konfiguration 12× MSVC `C4834` in `tests/execution_journal_t
 
 Die vorherigen Configure-Ausgaben aus der eingeschränkten Ausführung bleiben als `debug-configure.log` und `release-configure.log` dokumentiert. Der Fehler war durch den eingeschränkten Prozesskontext bedingt; mit angehobener Ausführung konfigurierte MSBuild den Compiler erfolgreich.
 
-## Git-Stand
+## Git-Stand und Entwicklungsworkflow
 
-Getesteter Implementierungsstand: `0d06568`. Branchname lokal: `main`; der lokale Branch wurde per Fast-Forward auf `origin/codex/2c1-unc-smb-tests` gebracht. Lokale README-/Dokumentations-/Ergebnisergänzungen stehen für den autorisierten Commit und Push auf den bestehenden Remote-Branch bereit. Root-Logs und Auditberichte bleiben untracked und werden nicht veröffentlicht.
+Die Konsolidierung wurde auf `main` abgeschlossen. Der konsolidierte Stand wurde bereits unter Commit `4548082` auf `origin/main` veröffentlicht.
+
+`main` ist die einzige reguläre Entwicklungs- und Integrationsbasis. Neue Arbeiten beginnen und enden grundsätzlich dort. Separate Branches oder Worktrees werden nur bei tatsächlich notwendiger paralleler Entwicklung verwendet.
+
+Am 26.12.2026 wurde der neue Development Runner erstmals vollständig auf `main` ausgeführt. Der getestete HEAD war `4548082206c22115f02d423be727e9335ac908b4`.
+
+| Konfiguration | Gesamt | Bestanden | Fehlgeschlagen | Übersprungen | Nicht ausgeführt | UNC/SMB |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Debug | 9 | 9 | 0 | 0 | 0 | bestanden |
+| Release | 9 | 9 | 0 | 0 | 0 | bestanden |
+
+Runner-Exitcode: 0. Laufzeit: ca. 125 Sekunden. Die Tests wurden auf lokalem Windows-NTFS ausgeführt; der UNC-/SMB-Test verwendete `\\192.168.178.22\share` und wurde in beiden Konfigurationen tatsächlich ausgeführt.
+
+Der Runner prüft Branch- und Remote-Drift, baut Debug und Release getrennt und wertet die JUnit-Ergebnisse aus. `-AllowDirty` erlaubt ausdrücklich lokale Änderungen, hebt die Driftprüfung aber nicht auf. Der Runner nimmt selbst keine Git-Änderungen vor.
+
+Die vollständigen Runner-Logs liegen lokal unter `out/dev-runner/` und werden ignoriert. Die älteren Konsolidierungslogs unter `artifacts/project-consolidation/v1/logs/` bleiben ebenfalls lokal erhalten und werden nicht veröffentlicht. Dieser Bericht hält die wesentlichen Ergebnisse dauerhaft fest.

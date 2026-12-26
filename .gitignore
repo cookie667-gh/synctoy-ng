@@ -13,5 +13,12 @@ cmake-build-*/
 *.pdb
 *.ilk
 
-# Local development runner reports and builds
-/out/dev-runner/
+
+# Local development output, backups and audit reports
+/out/
+
+# Generated snapshot-store logs
+/debug-snapshot-store.log
+/release-snapshot-store.log
+# Local-only consolidation logs
+/artifacts/project-consolidation/v1/logs/

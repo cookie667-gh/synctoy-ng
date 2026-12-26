@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Checks the integration branch, then builds and tests it on local Windows NTFS.
+Checks main, then builds and tests it on local Windows NTFS.
 .PARAMETER AllowDirty
 Tests local source changes explicitly. Branch drift still stops the run.
 .PARAMETER RepoRoot
@@ -21,7 +21,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$expectedBranch = 'codex/2c1-unc-smb-tests'
+$expectedBranch = 'main'
 function Read-Git {
     param([string[]]$GitArguments)
     $result = & $git --no-optional-locks -C $RepoRoot @GitArguments
