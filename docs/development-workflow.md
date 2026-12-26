@@ -84,3 +84,5 @@ The current branch is 39 commits ahead of `main` and 0 behind, with `main` as th
 ## Development runner
 
 Use one maintained PowerShell runner rather than pasted console fragments. It must have explicit START/END markers, initialize the Visual Studio developer environment, record Git topology and worktree state, configure/build Debug and Release, run CTest, run native NTFS and UNC checks when available, preserve full logs, and report passed/failed/skipped/not-run counts and exit codes. The runner must fail closed on unexpected branch drift or unrelated worktree changes. It must not stage, commit, push, reset, clean, or switch branches automatically.
+
+See the [runner setup and result guide](development-runner.md) for [`scripts/dev-runner.ps1`](../scripts/dev-runner.ps1).
