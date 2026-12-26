@@ -108,3 +108,12 @@ The read-only store resolves the generation named by `CURRENT` in work package
 2c.1. Further work covers native path and timestamp conversion, live root
 identity verification, publication, and synchronization planning and execution.
 [Snapshot store](snapshot-store.md)
+
+## Konsolidierung 2026-12-26
+
+Im konsolidierten Windows-Stand bestanden Debug und Release jeweils Build und
+9/9 CTest-Suites. `snapshot_tests` und `snapshot_store_tests` liefen nativ;
+der UNC/SMB-Test wurde in beiden Konfigurationen ausgeführt und bestand. Die
+früheren Windows-Ergebnisse im Abschnitt 2b beziehen sich weiterhin auf den
+damaligen Stand. Details stehen im
+[Konsolidierungsbericht](../artifacts/project-consolidation/v1/summary.md).

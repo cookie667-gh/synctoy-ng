@@ -1,5 +1,16 @@
 # SyncToy NG
 
+## Konsolidierungsstand (2026-12-26)
+
+Der Hauptarbeitsbaum wurde auf den aktuellen Integrationsbranch gebracht.
+Store, Journal, Recovery, Preview, Runner V2 und ihre Tests sind enthalten.
+Debug und Release wurden mit MSVC gebaut; in beiden Konfigurationen bestanden
+9/9 CTest-Suites. Der UNC/SMB-Test wurde ausgeführt und bestand. Der zunächst
+beobachtete `FileTracker`-Zugriffsfehler trat nur in der eingeschränkten
+Ausführung auf; mit angehobener Ausführung konfigurierten beide Builds
+erfolgreich. Details und Warnungen stehen im
+[Konsolidierungsbericht](artifacts/project-consolidation/v1/summary.md).
+
 SyncToy NG is a C++20 synchronization project. The current CLI scans a
 directory, and the core library can encode and validate paired snapshots.
 

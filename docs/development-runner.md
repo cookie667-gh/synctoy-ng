@@ -34,3 +34,12 @@ Resolve branch mismatch, dirty state, or ahead/behind commits before retrying. F
 ## Verification status
 
 Development started at `87b9a586094b4da0f3249e59b43b9ab7d1bdff5d` on `codex/2c1-unc-smb-tests`, with local and remote aligned. PowerShell 7.5.4 on Linux parsed the script and exercised dirty, wrong-branch, stale-branch, invalid UNC and non-Windows aborts. The early JSON reports recorded the unexecuted steps, and the CTest 3.25 JUnit fixture separated passed, failed, skipped and disabled cases. A missing XML file was reported as incomplete. Native Visual Studio initialization, Windows builds, NTFS and live SMB execution remain pending. Only this guide and the workflow link are published. The script and ignore-rule changes remain local.
+
+## Konsolidierung im Hauptrepository
+
+Runner V2 und seine CMake-/CLI-Integration sind am 2026-12-26 in `main`
+integriert. Der native MSVC Debug-/Release-Build und CTest bestanden mit je
+9/9 Suites; auch der konfigurierte UNC/SMB-Test lief erfolgreich. Für diese
+Verifikation wurden CMake/MSBuild direkt aufgerufen, nicht der Runner selbst.
+Der genaue Lauf samt Warnungen steht im
+[Konsolidierungsbericht](../artifacts/project-consolidation/v1/summary.md).

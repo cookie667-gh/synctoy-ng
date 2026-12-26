@@ -107,3 +107,12 @@ the scan metadata used for approval. The verification record distinguishes
 the original native failures from the corrected worktree's Linux tests,
 Windows cross-builds and pending native reruns.
 [2n.1 findings and verification status](windows-verification-2n.1.md)
+
+## Konsolidierung 2026-12-26
+
+Der Store wurde mit dem Journal-/Recovery-Stand aus dem Integrationsbranch
+abgeglichen. Native MSVC Debug und Release Builds bestanden; die
+`snapshot_store_tests` und `snapshot_store_unc_tests` bestanden in beiden
+Konfigurationen. Der UNC/SMB-Test wurde tatsächlich ausgeführt. Historische
+Resultate bleiben in den jeweiligen Work-Package-Berichten getrennt
+ausgewiesen.
