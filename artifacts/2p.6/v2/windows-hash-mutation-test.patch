@@ -1,0 +1,86 @@
+--- a/tests/directory_scanner_tests.cpp
++++ b/tests/directory_scanner_tests.cpp
+@@ -479,31 +479,57 @@
+         "hash read failure is isolated and a readable sibling has the expected digest");
+ }
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(_WIN32)
+ fs::path hash_mutation_path;
++bool hash_mutated = false;
++
+ bool test_mutation_during_hash()
+ {
+     TemporaryDirectory directory;
+-    hash_mutation_path = directory.path() / "race.txt";
+-    std::ofstream(hash_mutation_path) << std::string(128 * 1024, 'x');
+-    const auto result = synctoy::detail::scan_directory(directory.path(),
+-        [](ScanOperation operation, const fs::path&)
++    const auto root = directory.path() / "scan";
++    fs::create_directory(root);
++    hash_mutation_path = root / "race.txt";
++    hash_mutated = false;
++    constexpr auto bytes = 128 * 1024;
++    std::ofstream(hash_mutation_path, std::ios::binary) << std::string(bytes, 'x');
++    std::ofstream(root / "sibling.txt", std::ios::binary) << "abc";
++#ifdef _WIN32
++    std::ofstream(directory.path() / "replacement", std::ios::binary) << std::string(bytes, 'y');
++#endif
++    const auto original_time = fs::last_write_time(hash_mutation_path);
++    const auto result = synctoy::detail::scan_directory(root,
++        [](ScanOperation operation, const fs::path& relative)
+         {
+-            if (operation == ScanOperation::hash_file)
+-            {
+-                const auto time = fs::last_write_time(hash_mutation_path);
+-                std::fstream file(hash_mutation_path, std::ios::in | std::ios::out | std::ios::binary);
+-                file.exceptions(std::ios::failbit | std::ios::badbit);
+-                file.put('y');
+-                file.close();
+-                fs::last_write_time(hash_mutation_path, time);
+-            }
++            if (operation != ScanOperation::hash_file || relative != "race.txt" || hash_mutated)
++                return std::error_code{};
++            const auto time = fs::last_write_time(hash_mutation_path);
++#ifdef _WIN32
++            // The live reader denies write sharing but permits renames. Replace
++            // the named object while the first object's data handle stays open.
++            const auto staging = hash_mutation_path.parent_path().parent_path();
++            fs::rename(hash_mutation_path, staging / "original");
++            fs::rename(staging / "replacement", hash_mutation_path);
++#else
++            std::fstream file(hash_mutation_path, std::ios::in | std::ios::out | std::ios::binary);
++            file.exceptions(std::ios::failbit | std::ios::badbit);
++            file.put('y');
++            file.close();
++#endif
++            fs::last_write_time(hash_mutation_path, time);
++            hash_mutated = true;
+             return std::error_code{};
+         });
+-    return check(result.entries.size() == 1 && !result.entries.front().sha256
++    const auto race = std::ranges::find(result.entries, fs::path("race.txt"), &synctoy::FileEntry::relative_path);
++    const auto sibling = std::ranges::find(result.entries, fs::path("sibling.txt"), &synctoy::FileEntry::relative_path);
++    std::ifstream changed(hash_mutation_path, std::ios::binary);
++    return check(hash_mutated && changed.get() == 'y' && fs::file_size(hash_mutation_path) == bytes
++        && fs::last_write_time(hash_mutation_path) == original_time
++        && race != result.entries.end() && !race->sha256
+         && result.entry_state("race.txt") == ScanEntryState::unknown
+-        && has_issue(result, ScanOperation::hash_file, "race.txt", std::errc::state_not_recoverable),
+-        "a file changed during hashing is unknown even with restored mtime and unchanged size");
++        && has_issue(result, ScanOperation::hash_file, "race.txt", std::errc::state_not_recoverable)
++        && sibling != result.entries.end() && sibling->sha256
++        && result.entry_state("sibling.txt") == ScanEntryState::present,
++        "mutation during hashing is unknown despite restored mtime and unchanged size; sibling still hashed");
+ }
+ #endif
+ 
+@@ -554,7 +580,7 @@
+         test_interrupted_enumeration,
+         test_metadata_errors,
+         test_hash_scan_errors,
+-#ifdef __linux__
++#if defined(__linux__) || defined(_WIN32)
+         test_mutation_during_hash,
+ #endif
+         test_symlink_root
