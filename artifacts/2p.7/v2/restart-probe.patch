@@ -1,0 +1,123 @@
+--- a/artifacts/2n.6/v1/ntfs_lock_probe.cpp
++++ b/artifacts/2n.6/v1/ntfs_lock_probe.cpp
+@@ -531,6 +531,8 @@
+ enum class Guard { writer, reader, none, r, rh, rw, rwh, level1, level2, batch, filter, dir_r, dir_rh, both };
+ enum class End { commit, rollback, normal, crash_before, crash_middle, crash_after };
+ 
++enum class Restart { inspect, resume, collision };
++
+ struct Case
+ {
+     std::wstring name;
+@@ -538,6 +540,7 @@
+     Guard guard;
+     Action action;
+     End end;
++    Restart restart = Restart::inspect;
+ };
+ 
+ std::vector<Case> matrix()
+@@ -573,6 +576,12 @@
+     for (const auto& [label, end] : {std::pair{L"before", End::crash_before},
+              std::pair{L"middle", End::crash_middle}, std::pair{L"after", End::crash_after}})
+         cases.push_back({std::wstring(L"exchange-crash-") + label, Family::exchange, Guard::none, Action::fill, end});
++    cases.push_back({L"exchange-restart-install", Family::exchange, Guard::none, Action::fill,
++        End::crash_middle, Restart::resume});
++    cases.push_back({L"exchange-restart-collision", Family::exchange, Guard::none, Action::fill_same,
++        End::crash_middle, Restart::collision});
++    cases.push_back({L"exchange-restart-already-installed", Family::exchange, Guard::none, Action::fill,
++        End::crash_after, Restart::resume});
+     return cases;
+ }
+ 
+@@ -1297,6 +1306,78 @@
+     return expected;
+ }
+ 
++enum class RestartResult { installed, already_installed, occupied, invalid };
++
++RestartResult resume_exchange(Log& log, const Case& test, const fs::path& directory,
++    const Handle& parent, const View& initial, bool inject_collision)
++{
++    // initial is trusted fixture evidence held by the surviving controller.
++    // This probe intentionally has no durable receipt or product journal.
++    const auto live = snapshot(log, directory, "restart_before");
++    const auto old = open_file(directory / L"old", GENERIC_READ, FILE_SHARE_READ);
++    const auto backup = open_file(directory / L"backup", GENERIC_READ, FILE_SHARE_READ);
++    if (!old || !backup || !same(identity(old), initial.target) || !content_is(old, original_bytes)
++        || !same(identity(backup), initial.backup) || !content_is(backup, original_bytes))
++        return RestartResult::invalid;
++
++    if (same(live.target, initial.stage) && live.stage.missing())
++    {
++        const auto installed = open_file(directory / L"target", GENERIC_READ, FILE_SHARE_READ);
++        return installed && same(identity(installed), initial.stage) && content_is(installed, new_bytes)
++            ? RestartResult::already_installed : RestartResult::invalid;
++    }
++
++    const auto stage = open_file(directory / L"stage", GENERIC_READ | DELETE, FILE_SHARE_READ);
++    if (!stage || !same(identity(stage), initial.stage) || !content_is(stage, new_bytes))
++        return RestartResult::invalid;
++    if (!live.target.missing())
++    {
++        return same(live.target, initial.foreign) && content_is(directory / L"target", original_bytes)
++            ? RestartResult::occupied : RestartResult::invalid;
++    }
++
++    if (inject_collision)
++    {
++        // The separate worker has already terminated. Simulate a competing
++        // insertion at the exact boundary after observation and before rename.
++        if (!MoveFileExW((directory / L"foreign").c_str(), (directory / L"target").c_str(), 0))
++            fail("MoveFileExW restart fixture collision");
++        if (!same(identity(directory / L"target"), initial.foreign))
++            return RestartResult::invalid;
++    }
++    const auto rename = tested_rename(log, stage, parent, L"target", false);
++    const auto final = snapshot(log, directory, "restart_after");
++    if (test.restart == Restart::collision)
++    {
++        const bool collision = rename.error == ERROR_FILE_EXISTS || rename.error == ERROR_ALREADY_EXISTS;
++        return !rename.ok && collision && same(final.target, initial.foreign)
++            && same(final.stage, initial.stage) && content_is(directory / L"target", original_bytes)
++            ? RestartResult::occupied : RestartResult::invalid;
++    }
++    return rename.ok && same(final.target, initial.stage) && final.stage.missing()
++        && content_is(stage, new_bytes) ? RestartResult::installed : RestartResult::invalid;
++}
++
++bool verify_restart(Log& log, const Case& test, const fs::path& directory,
++    const Handle& parent, const View& initial)
++{
++    const bool collision = test.restart == Restart::collision;
++    const auto first = resume_exchange(log, test, directory, parent, initial, collision);
++    const auto expected_first = collision ? RestartResult::occupied
++        : test.end == End::crash_after ? RestartResult::already_installed : RestartResult::installed;
++    if (first != expected_first)
++    {
++        log.event("restart_result", "unexpected first restart outcome");
++        return false;
++    }
++    const auto second = resume_exchange(log, test, directory, parent, initial, false);
++    const bool unchanged = second == (collision ? RestartResult::occupied : RestartResult::already_installed);
++    log.event("restart_result", unchanged
++        ? (collision ? "foreign target preserved on replay" : "installed identity confirmed without replay")
++        : "unexpected repeated restart outcome");
++    return unchanged;
++}
++
+ bool cleanup_owned(Log& log, const fs::path& directory, const View& initial)
+ {
+     const std::array known{initial.target, initial.stage, initial.foreign, initial.backup};
+@@ -1394,7 +1475,11 @@
+ 
+     bool expected = ended && code == 0;
+     if (ended && code == simulated_crash)
++    {
+         expected = verify_crash(log, test, directory, initial);
++        if (expected && test.restart != Restart::inspect)
++            expected = verify_restart(log, test, directory, parent, initial);
++    }
+     else
+         snapshot(log, directory, "controller_final");
+     if (expected && code == 0)
