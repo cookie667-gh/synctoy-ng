@@ -1,0 +1,279 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <iostream>
++#include <map>
+ #include <string>
+ #include <string_view>
+ 
+@@ -115,6 +116,7 @@
+            "                 <left-root> <left-identity> <right-root> <right-identity> <coordinator>\n"
+            "  sync: install files, create directories or remove empty directories after reviewing the preview and entering YES.\n"
+            "  synctoy-ng recover <store> <coordinator> [--resume]\n"
++           "  synctoy-ng recover <store> <coordinator> --skip-conflict <run-id>\n"
+            "  synctoy-ng cleanup <store> <coordinator> [--apply]\n"
+            "  pair-id: 32 hexadecimal digits. Root and identity arguments must match the stored pair.\n";
+ }
+@@ -294,6 +296,88 @@
+     return count;
+ }
+ 
++void print_content_evidence(std::optional<std::uintmax_t> size,
++    std::optional<SnapshotTime> modified, const std::optional<ContentDigest>& digest)
++{
++    std::cout << "size=" << (size ? std::to_string(*size) : "unknown") << ", mtime=";
++    if (modified)
++        std::cout << modified->seconds << " Unix seconds + " << modified->nanoseconds << " ns";
++    else
++        std::cout << "unknown";
++    std::cout << ", SHA-256=";
++    if (digest)
++    {
++        constexpr std::string_view hex = "0123456789abcdef";
++        for (const auto byte : *digest)
++            std::cout << hex[byte >> 4] << hex[byte & 0x0f];
++    }
++    else
++        std::cout << "unknown";
++    std::cout << '\n';
++}
++
++void print_preview_conflict_evidence(const SyncPreview& preview, const ScanResult& left,
++    const ScanResult& right, const PairSnapshot* baseline)
++{
++    const auto needs_evidence = [](const PreviewEntry& entry)
++    {
++        return entry.status == PreviewStatus::conflict || (entry.status == PreviewStatus::blocked
++            && entry.reason == PreviewReason::insufficient_metadata);
++    };
++    if (std::ranges::none_of(preview.entries, needs_evidence))
++        return;
++
++    std::map<fs::path, std::array<const FileEntry*, 2>> files;
++    for (const auto& entry : preview.entries)
++        if (needs_evidence(entry))
++            files.try_emplace(entry.relative_path);
++    for (const auto& item : {std::pair{&left, 0u}, std::pair{&right, 1u}})
++        for (const auto& entry : item.first->entries)
++            if (const auto found = files.find(entry.relative_path); found != files.end())
++                found->second[item.second] = &entry;
++
++    for (const auto& entry : preview.entries)
++    {
++        if (!needs_evidence(entry))
++            continue;
++        std::cout << "Conflict evidence for ";
++        print_path(std::cout, entry.relative_path);
++        std::cout << " (no version selected):\n";
++
++        std::vector<std::u8string> components;
++        for (const auto& part : entry.relative_path)
++            components.push_back(part.u8string());
++        const auto& observed = files.at(entry.relative_path);
++        const auto print_side = [&](std::size_t side, const char* label, const SideChange& change)
++        {
++            std::cout << "  " << label << " current: ";
++            if (change.observed == ScanEntryState::present && observed[side])
++            {
++                const auto& file = *observed[side];
++                print_content_evidence(file.size, detail::preview_timestamp(file), file.sha256);
++            }
++            else
++                std::cout << (change.observed == ScanEntryState::absent ? "absent" : "unknown") << '\n';
++
++            std::cout << "  " << label << " baseline: ";
++            if (baseline)
++            {
++                const auto& inventory = side == 0 ? baseline->left : baseline->right;
++                const auto found = std::ranges::lower_bound(inventory.entries, components, {},
++                    &SnapshotEntry::relative_path);
++                if (found != inventory.entries.end() && found->relative_path == components)
++                {
++                    print_content_evidence(found->size, found->last_write_time, found->sha256);
++                    return;
++                }
++            }
++            std::cout << (baseline ? "absent" : "unavailable") << '\n';
++        };
++        print_side(0, "Left", entry.left);
++        print_side(1, "Right", entry.right);
++    }
++}
++
+ void print_installation(const ApprovalBinding& binding, const ApprovedOperation& operation)
+ {
+     fs::path relative;
+@@ -473,6 +557,7 @@
+     const auto blocked = print_entries(std::cout, preview, PreviewStatus::blocked, "BLOCKED");
+     const auto proposed = print_entries(std::cout, preview, PreviewStatus::proposed, "PROPOSED");
+     const auto no_action = print_entries(std::cout, preview, PreviewStatus::no_action, "NO ACTION");
++    print_preview_conflict_evidence(preview, left, right, baseline ? &*baseline : nullptr);
+     std::cout << "\nSummary: " << proposed << " proposed, " << conflicts << " conflicts, "
+               << blocked << " blocked, " << no_action << " without action.\n";
+     if (!execute)
+@@ -544,7 +629,8 @@
+     return generation ? std::to_string(*generation) : "none (first run)";
+ }
+ 
+-int run_recovery(const fs::path& store, const fs::path& coordinator, bool resume)
++int run_recovery(const fs::path& store, const fs::path& coordinator, bool resume,
++    std::optional<ExecutionRunId> skip = std::nullopt)
+ {
+     if (store.empty() || coordinator.empty())
+     {
+@@ -556,6 +642,18 @@
+     {
+         ExecutionJournalSession session(coordinator, store, ExecutionSessionMode::recovery_only);
+         const auto* journal = session.journal();
++        if (skip)
++        {
++            if (!journal || journal->terminal() || journal->run_id() != *skip || !journal->conflict())
++            {
++                std::cerr << "No unresolved conflict matches the supplied run ID.\n";
++                return 5;
++            }
++            std::cout << "Conflict in run ";
++            print_id(*skip);
++            std::cout << " skipped. It remains unresolved.\n";
++            return 5;
++        }
+         if (!journal)
+         {
+             std::cout << "No execution journal found.\n";
+@@ -595,6 +693,22 @@
+         }
+         if (const auto& conflict = journal->conflict())
+         {
++            const auto& operation = journal->approval().operations().front();
++            fs::path relative;
++            for (const auto& component : operation.path)
++                relative /= fs::path(component);
++            std::cout << "Conflict path: ";
++            print_path(std::cout, relative, true);
++            std::cout << '\n';
++            for (const auto& side : {std::pair{&operation.source, "Approved source"},
++                                    std::pair{&operation.destination, "Approved target"}})
++            {
++                const auto* present = std::get_if<ExpectedPresent>(&side.first->observation);
++                const auto content = present ? present->content : std::nullopt;
++                std::cout << side.second << ": ";
++                print_content_evidence(content ? std::optional{content->size} : std::nullopt, std::nullopt,
++                    content ? std::optional{content->sha256} : std::nullopt);
++            }
+             std::cout << "Conflict artifact: ";
+             print_path(std::cout, fs::absolute(coordinator) / fs::path(conflict->name), true);
+             std::cout << "\nReason: " << conflict_reason_name(conflict->reason) << '\n';
+@@ -757,6 +871,16 @@
+             return run_preview(argv + 2);
+         if (argc == 10 && command == u8"sync")
+             return run_preview(argv + 2, true);
++        if (command == u8"recover" && argc == 6 && fs::path(argv[4]).u8string() == u8"--skip-conflict")
++        {
++            const auto run = parse_pair_id(fs::path(argv[5]).u8string());
++            if (!run)
++            {
++                std::cerr << "Invalid run ID for --skip-conflict.\n";
++                return 1;
++            }
++            return run_recovery(fs::path(argv[2]), fs::path(argv[3]), false, run);
++        }
+         if (command == u8"recover" && (argc == 4 || (argc == 5 && fs::path(argv[4]).u8string() == u8"--resume")))
+             return run_recovery(fs::path(argv[2]), fs::path(argv[3]), argc == 5);
+         if (command == u8"cleanup" && (argc == 4 || (argc == 5 && fs::path(argv[4]).u8string() == u8"--apply")))
+--- a/tests/preview_cli_tests.cmake
++++ b/tests/preview_cli_tests.cmake
+@@ -77,6 +77,11 @@
+ run_cli(3 preview echo store ${pair_args})
+ expect_text("Baseline: snapshot generation 1")
+ expect_text("[CONFLICT] \"conflict.txt\"  left: modified, right: modified (both sides changed)")
++expect_text("Conflict evidence for \"conflict.txt\" (no version selected)")
++expect_text("Left current: size=12, mtime=5 Unix seconds + 0 ns, SHA-256=")
++expect_text("Right current: size=13, mtime=5 Unix seconds + 0 ns, SHA-256=")
++expect_text("Left baseline: size=10")
++expect_text("Right baseline: size=10")
+ expect_text("[BLOCKED] Remove file from right  \"old.txt\"")
+ expect_text("[PROPOSED] Copy file left -> right  \"new left.txt\"")
+ expect_text("[NO ACTION] \"new right.txt\"")
+@@ -89,6 +94,13 @@
+ expect_text("[NO ACTION] \"old.txt\"  left: deleted, right: unchanged (Contribute does not propagate deletions)")
+ reject_text("[PROPOSED] Remove")
+ 
++file(WRITE "${fixture}/fresh right/fresh.txt" "different")
++run_cli(3 preview echo "missing store" ${pair_id} "fresh left" left "fresh right" right)
++expect_text("Conflict evidence for \"fresh.txt\" (no version selected)")
++expect_text("Left baseline: unavailable")
++expect_text("Right baseline: unavailable")
++
++
+ run_cli(2 preview echo store ${pair_id} "left root" left:wrong "right root" right:stable)
+ expect_text("Cannot load snapshot baseline")
+ expect_text("root binding mismatch")
+--- a/tests/sync_cli_tests.cmake
++++ b/tests/sync_cli_tests.cmake
+@@ -73,6 +73,14 @@
+ expect_text("[2/2] Creating")
+ expect_text("Verifying both complete inventories")
+ expect_text("Published snapshot generation 1")
++# A run ID alone must not authorize skipping a non-conflict journal.
++file(SHA256 "${fixture}/create/coord/EXECUTION.journal" skip_before)
++run_cli(create eof 5 recover store coord --skip-conflict 42000000000000000000000000000000)
++expect_text("No unresolved conflict matches the supplied run ID")
++file(SHA256 "${fixture}/create/coord/EXECUTION.journal" skip_after)
++if(NOT skip_before STREQUAL skip_after)
++    message(FATAL_ERROR "Rejected skip changed the execution journal")
++endif()
+ file(READ "${fixture}/create/right/sub/new.txt" copied_right)
+ file(READ "${fixture}/create/left/from-right.txt" copied_left)
+ if(NOT copied_right STREQUAL "left original" OR NOT copied_left STREQUAL "right original")
+@@ -578,6 +586,12 @@
+             file(SHA256 "${root}/coord/EXECUTION.journal" secured_before)
+             run_cli("${name}" yes 5 recover store coord --resume)
+             expect_text("manual resolution is required")
++            if(phase STREQUAL "flushed")
++                run_cli("${name}" eof 5 recover store coord --skip-conflict 41000000000000000000000000000000)
++                expect_text("No unresolved conflict matches the supplied run ID")
++                run_cli("${name}" eof 5 recover store coord --skip-conflict 42000000000000000000000000000000)
++                expect_text("skipped. It remains unresolved.")
++            endif()
+             file(SHA256 "${root}/coord/EXECUTION.journal" secured_after)
+             if(NOT secured_after STREQUAL secured_before)
+                 message(FATAL_ERROR "${name}: repeated recovery modified the secured journal")
+--- /dev/null
++++ b/docs/conflict-review.md
+@@ -0,0 +1,34 @@
++# Reviewing unresolved conflicts
++
++`synctoy-ng preview` shows conflicting relative paths with current and
++baseline evidence for each side. Each observed version includes size,
++modification time and SHA-256 when available. Root paths and the shared
++baseline generation are shown above the entries. An absent value or digest
++is displayed explicitly. This output does not select a source or a target.
++
++`synctoy-ng recover <store> <coordinator>` shows the recorded conflict run
++ID, the approved source and target evidence, and the conflict copy. The
++approved metadata describe the original approval. They do not authenticate
++the current source or target.
++
++Use `synctoy-ng recover <store> <coordinator> --skip-conflict <run-id>`
++to leave an identified conflict unresolved. Exit code 5 reports that recovery
++is still required. Skip leaves the journal, conflict copy and CURRENT intact.
++It cannot turn a conflict copy into a cleanup candidate.
++
++## Remaining transaction work
++
++Source-wins and target-wins require a recoverable, identity-bound exchange
++and a durable resolution receipt. The current NTFS path deliberately rejects
++replacement. Relaxing delete sharing would allow another process to replace
++the checked target name. The existing conflict-copy confirmation proves the
++copy, while the conflict and its baseline remain open. It provides no
++evidence of an applied resolution.
++
++Before allowing either mutating action, define an exchange contract that
++preserves the approved target and opposite version across each crash
++boundary. A staged multi-rename design would need its own reviewed journal
++states for a temporarily absent target and independent name collisions.
++An implementation must verify the installed object, opposite copy and
++paired baseline before accepting a terminal resolution receipt. Uncertain
++states retain all artifacts and continue to block new runs.
