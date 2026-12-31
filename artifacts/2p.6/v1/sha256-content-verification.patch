@@ -1,0 +1,1065 @@
+diff --git a/README.md b/README.md
+index f64bd16..5aabf97 100644
+--- a/README.md
++++ b/README.md
+@@ -59,3 +59,9 @@ The branch and development plan is documented in
+ Each completed work package records its verification and relevant logs under
+ `artifacts/<work-package>/<version>/`. The required format and publication
+ rules are defined in `AGENTS.md` and `docs/results-workflow.md`.
++
++
++On Linux and Windows, scan and preview use SHA-256 for regular-file content
++classification. New snapshots retain verified digests. If a legacy baseline
++lacks digests, the preview can verify current equality while leaving the
++historical direction unknown. [Snapshot format and baseline refresh](docs/snapshot-format.md)
+diff --git a/docs/snapshot-format.md b/docs/snapshot-format.md
+index 93dc435..5e03ef4 100644
+--- a/docs/snapshot-format.md
++++ b/docs/snapshot-format.md
+@@ -1,4 +1,4 @@
+-# Snapshot format v1
++# Snapshot formats v1 and v2
+ 
+ The public types and buffer codec are declared in `include/synctoy/snapshot.h`.
+ `SyncPair` binds a nonzero 128-bit pair ID to ordered left and right roots.
+@@ -8,6 +8,9 @@ The public types and buffer codec are declared in `include/synctoy/snapshot.h`.
+ expected generation. Invalid data raises `SnapshotFormatError`. A successful
+ parse returns both inventories together.
+ 
++New snapshots use v2. The decoder also accepts v1 and leaves every v1 digest
++absent. A decoded v1 snapshot retains its version when serialized again so
++existing execution journals can validate recorded snapshot digests.
+ The binary layout of v1 is unchanged. The current implementation applies
+ stricter validation and may reject older v1 snapshots that previous
+ implementations accepted.
+@@ -22,7 +25,7 @@ nonempty and exclude NUL.
+ | Order | Field | Encoding |
+ | --- | --- | --- |
+ | 1 | Magic | Eight bytes, `STNGSNAP` |
+-| 2 | Format version | u32, currently 1 |
++| 2 | Format version | u32, 1 or 2 |
+ | 3 | Pair ID | 16 bytes in caller-supplied order, all-zero value reserved |
+ | 4 | Generation | u64, minimum 1 |
+ | 5 | Left section | Section tagged `L` (0x4c) |
+@@ -45,15 +48,27 @@ Each entry consists of the following fields in order.
+ | --- | --- |
+ | Path | u16 component count, then one text field per component |
+ | Entry type | u8, 1 regular file, 2 directory, 3 symlink, 4 other, 5 reparse point |
+-| Metadata flags | u8, bit 0 means size is present, bit 1 means modification time is present |
++| Metadata flags | u8, bit 0 means size is present, bit 1 means modification time is present, in v2 bit 2 means SHA-256 is present |
+ | Size | u64 byte count, present only when bit 0 is set |
+ | Modification time | i64 seconds (two's complement) and u32 nanoseconds, present only when bit 1 is set |
++| SHA-256 | 32 raw digest bytes in algorithm output order, present only when v2 bit 2 is set |
+ 
+ Seconds are measured from the Unix epoch, rounded toward negative infinity.
+ The fraction is in 0 through 999,999,999. For example, a quarter second before
+ the epoch is represented by seconds `-1` and nanoseconds `750000000`. The
+ format uses explicit entry tags and has a fixed time scale across platforms.
+ 
++A digest requires a regular file and a known size. V1 rejects bit 2. A
++truncated digest is invalid. The same file-size, section, CRC32C and decoded
++inventory budget rules apply to both versions.
++
++To refresh a hashless baseline, first obtain complete scans of both sides.
++Where no historical digest exists, equal verified current contents can be
++recorded in a new baseline without copying either file. Confirm the snapshot
++publication through the normal `sync` approval. Sites with unresolved
++differences require manual reconciliation before that path is available.
++A missing historical digest cannot establish which side changed.
++
+ ## Validation and limits
+ 
+ - All sections must occur once, in order, and consume their declared lengths.
+@@ -93,7 +108,7 @@ buffers and introduces no file I/O or dependency.
+ 
+ ## Work package 2b status
+ 
+-The paired snapshot model and in-memory v1 codec are implemented. The decoder
++The paired snapshot model and in-memory v1/v2 codec are implemented. The decoder
+ validates pair and generation metadata, CRC32C, entry ordering, path components
+ and recorded ancestors. Both inventories share a 128 MiB decoded-data budget.
+ The regression suite exercises acceptance at the exact limit and rejection
+diff --git a/include/synctoy/directory_scanner.h b/include/synctoy/directory_scanner.h
+index 27fab60..12ac999 100644
+--- a/include/synctoy/directory_scanner.h
++++ b/include/synctoy/directory_scanner.h
+@@ -3,6 +3,7 @@
+ #include "synctoy/file_entry.h"
+ 
+ #include <filesystem>
++#include <string>
+ #include <system_error>
+ #include <vector>
+ 
+@@ -15,7 +16,8 @@ enum class ScanOperation
+     enumerate_directory,
+     open_directory,
+     read_file_size,
+-    read_last_write_time
++    read_last_write_time,
++    hash_file
+ };
+ 
+ struct ScanIssue
+@@ -23,6 +25,7 @@ struct ScanIssue
+     std::filesystem::path relative_path;
+     ScanOperation operation;
+     std::error_code error;
++    std::string detail{};
+ };
+ 
+ enum class ScanEntryState
+diff --git a/include/synctoy/file_entry.h b/include/synctoy/file_entry.h
+index 479b9ce..91009e9 100644
+--- a/include/synctoy/file_entry.h
++++ b/include/synctoy/file_entry.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ #include <filesystem>
+ #include <optional>
+@@ -16,6 +17,8 @@ enum class EntryType
+     reparse_point
+ };
+ 
++using ContentDigest = std::array<std::uint8_t, 32>;
++
+ struct FileEntry
+ {
+     std::filesystem::path relative_path;
+@@ -23,6 +26,7 @@ struct FileEntry
+ 
+     std::optional<std::uintmax_t> size;
+     std::optional<std::filesystem::file_time_type> last_write_time;
++    std::optional<ContentDigest> sha256{};
+ };
+ 
+ } // namespace synctoy
+diff --git a/include/synctoy/snapshot.h b/include/synctoy/snapshot.h
+index b013bc3..0b568da 100644
+--- a/include/synctoy/snapshot.h
++++ b/include/synctoy/snapshot.h
+@@ -50,6 +50,7 @@ struct SnapshotEntry
+     EntryType type{EntryType::regular_file};
+     std::optional<std::uint64_t> size;
+     std::optional<SnapshotTime> last_write_time;
++    std::optional<ContentDigest> sha256{};
+ 
+     bool operator==(const SnapshotEntry&) const = default;
+ };
+@@ -68,6 +69,8 @@ struct PairSnapshot
+     std::uint64_t generation{};
+     Inventory left;
+     Inventory right;
++    // Preserve the wire version for digests referenced by existing journals.
++    std::uint32_t wire_version{2};
+ 
+     bool operator==(const PairSnapshot&) const = default;
+ };
+diff --git a/include/synctoy/sync_preview.h b/include/synctoy/sync_preview.h
+index 3a5e7cd..89f888c 100644
+--- a/include/synctoy/sync_preview.h
++++ b/include/synctoy/sync_preview.h
+@@ -25,7 +25,7 @@ enum class PreviewBackend { local_linux, local_ntfs, read_only };
+ }
+ enum class PreviewReason
+ {
+-    none, right_only, deletion_disabled, both_changed, unknown_scan, insufficient_metadata,
++    none, right_only, deletion_disabled, both_changed, unknown_scan, insufficient_metadata, identical_contents,
+     unsupported_type, type_mismatch, unsupported_path, name_collision, unsafe_ancestor,
+     directory_contents, contribute_preserves_existing, file_removal_unavailable,
+     directory_removal_unavailable, missing_source_parent, read_only_backend
+diff --git a/src/directory_scanner.cpp b/src/directory_scanner.cpp
+index 10d1cca..80bf5f0 100644
+--- a/src/directory_scanner.cpp
++++ b/src/directory_scanner.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <memory>
++#include <stdexcept>
+ #include <utility>
+ 
+ #ifdef _WIN32
+@@ -237,6 +238,7 @@ ScanEntryState ScanResult::entry_state(const fs::path& relative_path) const
+             if (is_same_or_below(relative_path, issue.relative_path))
+                 return ScanEntryState::unknown;
+             break;
++        case ScanOperation::hash_file:
+         case ScanOperation::read_file_size:
+         case ScanOperation::read_last_write_time:
+             if (relative_path == issue.relative_path)
+@@ -397,6 +399,27 @@ ScanResult detail::scan_directory(const fs::path& root, ScanFault fault)
+                         });
+                     }
+                 }
++                if (type == EntryType::regular_file && entry.size && entry.last_write_time)
++                {
++                    std::error_code hash_error;
++                    std::string detail_message;
++                    try
++                    {
++                        entry.sha256 = detail::hash_scan_file(absolute_root, entry, fault);
++                    }
++                    catch (const std::system_error& error)
++                    {
++                        hash_error = error.code();
++                        detail_message = error.what();
++                    }
++                    catch (const std::runtime_error& error)
++                    {
++                        hash_error = std::make_error_code(std::errc::state_not_recoverable);
++                        detail_message = error.what();
++                    }
++                    if (hash_error)
++                        result.issues.push_back({relative_path, ScanOperation::hash_file, hash_error, std::move(detail_message)});
++                }
+                 result.entries.push_back(std::move(entry));
+             }
+ 
+diff --git a/src/directory_scanner_test_access.h b/src/directory_scanner_test_access.h
+index 4f76e3f..a68388e 100644
+--- a/src/directory_scanner_test_access.h
++++ b/src/directory_scanner_test_access.h
+@@ -10,6 +10,9 @@ namespace synctoy::detail
+ using ScanFault = std::error_code (*)(
+     ScanOperation operation, const std::filesystem::path& relative_path);
+ 
++// Hash through the execution layer's handle-relative filesystem access.
++ContentDigest hash_scan_file(const std::filesystem::path& absolute_root, const FileEntry& entry, ScanFault fault);
++
+ ScanResult scan_directory(const std::filesystem::path& root, ScanFault fault);
+ 
+ } // namespace synctoy::detail
+diff --git a/src/main.cpp b/src/main.cpp
+index 9e3412f..6d5900f 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -46,6 +46,8 @@ const char* scan_operation_name(synctoy::ScanOperation operation)
+         return "open directory";
+     case synctoy::ScanOperation::read_file_size:
+         return "read file size";
++    case synctoy::ScanOperation::hash_file:
++        return "verify SHA-256";
+     case synctoy::ScanOperation::read_last_write_time:
+         return "read modification time";
+     }
+@@ -85,7 +87,7 @@ int run_scan(const fs::path& root)
+         std::cerr << "Warning: "
+                   << issue.relative_path.string()
+                   << " (" << scan_operation_name(issue.operation) << ")"
+-                  << ": " << issue.error.message() << '\n';
++                  << ": " << (issue.detail.empty() ? issue.error.message() : issue.detail) << '\n';
+     }
+ 
+     for (const auto& directory : result.incomplete_directories)
+@@ -214,6 +216,7 @@ const char* reason_name(PreviewReason reason)
+     case PreviewReason::both_changed: return "both sides changed";
+     case PreviewReason::unknown_scan: return "scan state is unknown";
+     case PreviewReason::insufficient_metadata: return "insufficient metadata";
++    case PreviewReason::identical_contents: return "verified identical contents; historical direction unavailable";
+     case PreviewReason::unsupported_type: return "unsupported entry type";
+     case PreviewReason::type_mismatch: return "entry types differ";
+     case PreviewReason::unsupported_path: return "unsupported path";
+@@ -255,7 +258,7 @@ void print_scan(std::ostream& out, const char* side, const fs::path& root, const
+     {
+         out << "  [SCAN ISSUE] ";
+         print_path(out, issue.relative_path);
+-        out << " (" << scan_operation_name(issue.operation) << "): " << issue.error.message() << '\n';
++        out << " (" << scan_operation_name(issue.operation) << "): " << (issue.detail.empty() ? issue.error.message() : issue.detail) << '\n';
+     }
+     for (const auto& directory : scan.incomplete_directories)
+     {
+diff --git a/src/snapshot.cpp b/src/snapshot.cpp
+index a549d6a..f65c038 100644
+--- a/src/snapshot.cpp
++++ b/src/snapshot.cpp
+@@ -14,7 +14,7 @@ namespace
+ {
+ 
+ constexpr std::array<std::uint8_t, 8> magic{'S', 'T', 'N', 'G', 'S', 'N', 'A', 'P'};
+-constexpr std::uint32_t format_version = 1;
++constexpr std::uint32_t format_version = 2;
+ using detail::crc32c;
+ using detail::max_snapshot_bytes;
+ constexpr std::size_t max_decoded_bytes = 128 * 1024 * 1024;
+@@ -32,6 +32,7 @@ constexpr std::size_t max_binding_field_bytes = 4096;
+ constexpr std::size_t crc_bytes = sizeof(std::uint32_t);
+ constexpr std::uint8_t left_tag = 'L';
+ constexpr std::uint8_t right_tag = 'R';
++constexpr std::uint8_t has_digest = 4;
+ constexpr std::uint8_t has_size = 1;
+ constexpr std::uint8_t has_time = 2;
+ 
+@@ -308,6 +309,8 @@ void validate_entry(const SnapshotEntry& entry, const SnapshotEntry* previous)
+         }
+     }
+ 
++    if (entry.sha256 && (entry.type != EntryType::regular_file || !entry.size))
++        throw SnapshotFormatError("SHA-256 requires a regular file with known size");
+     if (entry.size && entry.type != EntryType::regular_file)
+         throw SnapshotFormatError("file size is only valid for a regular file");
+     if (entry.last_write_time)
+@@ -326,7 +329,7 @@ void write_entry(Writer& writer, const SnapshotEntry& entry)
+         writer.text(component);
+ 
+     writer.integer(encode_type(entry.type));
+-    const auto flags = (entry.size ? has_size : 0) | (entry.last_write_time ? has_time : 0);
++    const auto flags = (entry.size ? has_size : 0) | (entry.last_write_time ? has_time : 0) | (entry.sha256 ? has_digest : 0);
+     writer.integer(static_cast<std::uint8_t>(flags));
+     if (entry.size)
+         writer.integer(*entry.size);
+@@ -335,9 +338,11 @@ void write_entry(Writer& writer, const SnapshotEntry& entry)
+         writer.integer(static_cast<std::uint64_t>(entry.last_write_time->seconds));
+         writer.integer(entry.last_write_time->nanoseconds);
+     }
++    if (entry.sha256)
++        writer.bytes(*entry.sha256);
+ }
+ 
+-SnapshotEntry read_entry(Reader& reader, DecodedBudget& budget)
++SnapshotEntry read_entry(Reader& reader, DecodedBudget& budget, std::uint32_t version)
+ {
+     SnapshotEntry entry;
+     const auto count = reader.integer<std::uint16_t>();
+@@ -359,7 +364,7 @@ SnapshotEntry read_entry(Reader& reader, DecodedBudget& budget)
+ 
+     entry.type = decode_type(reader.integer<std::uint8_t>());
+     const auto flags = reader.integer<std::uint8_t>();
+-    if ((flags & ~(has_size | has_time)) != 0)
++    if ((flags & ~(has_size | has_time | (version == 2 ? has_digest : 0))) != 0)
+         throw SnapshotFormatError("unknown metadata flag");
+     if ((flags & has_size) != 0)
+         entry.size = reader.integer<std::uint64_t>();
+@@ -370,6 +375,11 @@ SnapshotEntry read_entry(Reader& reader, DecodedBudget& budget)
+             reader.integer<std::uint32_t>()
+         };
+     }
++    if ((flags & has_digest) != 0)
++    {
++        entry.sha256.emplace();
++        std::ranges::copy(reader.take(entry.sha256->size()), entry.sha256->begin());
++    }
+     return entry;
+ }
+ 
+@@ -381,7 +391,7 @@ SnapshotEntry read_entry(Reader& reader, DecodedBudget& budget)
+ }
+ 
+ void write_section(Writer& writer, std::uint8_t side, const RootBinding& binding,
+-                   const Inventory& inventory, DecodedBudget& budget)
++                   const Inventory& inventory, DecodedBudget& budget, std::uint32_t version)
+ {
+     validate_binding(binding);
+     if (inventory.entries.size() > max_entries)
+@@ -408,6 +418,8 @@ void write_section(Writer& writer, std::uint8_t side, const RootBinding& binding
+             budget.charge(entry.relative_path.size() * component_charge);
+             for (const auto& component : entry.relative_path)
+                 budget.charge_text(component.size());
++            if (version == 1 && entry.sha256)
++                throw SnapshotFormatError("version 1 cannot encode SHA-256");
+             write_entry(writer, entry);
+         }
+         catch (const SnapshotFormatError& error)
+@@ -420,7 +432,7 @@ void write_section(Writer& writer, std::uint8_t side, const RootBinding& binding
+ }
+ 
+ Inventory read_section(Reader& reader, std::uint8_t side, const RootBinding& expected_binding,
+-                       DecodedBudget& budget)
++                       DecodedBudget& budget, std::uint32_t version)
+ {
+     if (reader.integer<std::uint8_t>() != side)
+         throw SnapshotFormatError("unexpected snapshot section marker");
+@@ -449,7 +461,7 @@ Inventory read_section(Reader& reader, std::uint8_t side, const RootBinding& exp
+     {
+         try
+         {
+-            auto entry = read_entry(section, budget);
++            auto entry = read_entry(section, budget, version);
+             validate_entry(entry, inventory.entries.empty() ? nullptr : &inventory.entries.back());
+             inventory.entries.push_back(std::move(entry));
+         }
+@@ -487,12 +499,14 @@ std::vector<std::uint8_t> serialize_snapshot(const PairSnapshot& snapshot)
+ 
+     Writer writer;
+     writer.bytes(magic);
+-    writer.integer(format_version);
++    if (snapshot.wire_version != 1 && snapshot.wire_version != format_version)
++        throw SnapshotFormatError("unsupported snapshot format version");
++    writer.integer(snapshot.wire_version);
+     writer.bytes(snapshot.pair.id);
+     writer.integer(snapshot.generation);
+     DecodedBudget budget;
+-    write_section(writer, left_tag, snapshot.pair.left, snapshot.left, budget);
+-    write_section(writer, right_tag, snapshot.pair.right, snapshot.right, budget);
++    write_section(writer, left_tag, snapshot.pair.left, snapshot.left, budget, snapshot.wire_version);
++    write_section(writer, right_tag, snapshot.pair.right, snapshot.right, budget, snapshot.wire_version);
+     return writer.finish();
+ }
+ 
+@@ -508,7 +522,8 @@ PairSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes, const Syn
+     Reader reader(payload);
+     if (!std::ranges::equal(reader.take(magic.size()), magic))
+         throw SnapshotFormatError("invalid snapshot magic");
+-    if (reader.integer<std::uint32_t>() != format_version)
++    const auto version = reader.integer<std::uint32_t>();
++    if (version != 1 && version != format_version)
+         throw SnapshotFormatError("unsupported snapshot format version");
+ 
+     Reader trailer(bytes.last(crc_bytes));
+@@ -527,11 +542,11 @@ PairSnapshot deserialize_snapshot(std::span<const std::uint8_t> bytes, const Syn
+         throw SnapshotFormatError("left and right root locations must differ");
+ 
+     DecodedBudget budget;
+-    auto left = read_section(reader, left_tag, expected_pair.left, budget);
+-    auto right = read_section(reader, right_tag, expected_pair.right, budget);
++    auto left = read_section(reader, left_tag, expected_pair.left, budget, version);
++    auto right = read_section(reader, right_tag, expected_pair.right, budget, version);
+     if (reader.remaining() != 0)
+         throw SnapshotFormatError("unexpected data after snapshot sections");
+-    return {expected_pair, generation, std::move(left), std::move(right)};
++    return {expected_pair, generation, std::move(left), std::move(right), version};
+ }
+ 
+ } // namespace synctoy
+diff --git a/src/snapshot_store.cpp b/src/snapshot_store.cpp
+index b61b8c6..0430b11 100644
+--- a/src/snapshot_store.cpp
++++ b/src/snapshot_store.cpp
+@@ -4,6 +4,7 @@
+ #include "execution_journal_limits.h"
+ #include "execution_preview.h"
+ #include "execution_hash.h"
++#include "directory_scanner_test_access.h"
+ #include "execution_staging.h"
+ #include "snapshot_binary.h"
+ #include "snapshot_path.h"
+@@ -1289,7 +1290,8 @@ Handle open_live_data(const Handle& parent, const fs::path& name, const Handle&
+     return data;
+ }
+ 
+-ExpectedFileContent hash_live_data(const Handle& data, std::optional<std::uint64_t> expected_size)
++ExpectedFileContent hash_live_data(const Handle& data, std::optional<std::uint64_t> expected_size,
++    const std::function<void()>& after_read = {})
+ {
+ #ifdef __linux__
+     struct stat before{}, after{};
+@@ -1308,6 +1310,8 @@ ExpectedFileContent hash_live_data(const Handle& data, std::optional<std::uint64
+         if (!count)
+             throw ExecutionJournalError("approved file shrank while hashing");
+         remaining -= count;
++        if (after_read)
++            after_read();
+         return count;
+     });
+     std::array<std::uint8_t, 1> extra{};
+@@ -1591,22 +1595,27 @@ ExecutionInventories capture_inventories(const std::array<ExecutionDirectory, 2>
+     return result;
+ }
+ 
+-PairSnapshot inventory_snapshot(const ApprovalBinding& binding, const ExecutionInventories& trees)
++PairSnapshot inventory_snapshot(const ApprovalBinding& binding, const ExecutionInventories& trees,
++    std::uint32_t wire_version = 2)
+ {
+-    PairSnapshot result{binding.pair, binding.previous_generation.value_or(0) + 1, {}, {}};
++    PairSnapshot result{binding.pair, binding.previous_generation.value_or(0) + 1, {}, {}, wire_version};
+     std::array sections{&result.left, &result.right};
+     for (std::size_t i = 0; i < trees.size(); ++i)
+         for (const auto& [path, entry] : trees[i])
+         {
+             const auto size = entry.observed.content ? std::optional{entry.observed.content->size} : std::nullopt;
+-            sections[i]->entries.push_back({path, entry.observed.type, size, entry.modified});
++            const auto digest = wire_version == 2 && entry.observed.content
++                ? std::optional{entry.observed.content->sha256} : std::nullopt;
++            sections[i]->entries.push_back({path, entry.observed.type, size, entry.modified, digest});
+         }
+     return result;
+ }
+ 
+ ExecutionDigest inventory_fingerprint(const ApprovalBinding& binding, const ExecutionInventories& trees)
+ {
+-    auto bytes = serialize_snapshot(inventory_snapshot(binding, trees));
++    // Keep approval/journal fingerprints stable across the snapshot upgrade.
++    // The fingerprint already includes each file digest below.
++    auto bytes = serialize_snapshot(inventory_snapshot(binding, trees, 1));
+     for (const auto& tree : trees)
+         for (const auto& [path, entry] : tree)
+         {
+@@ -2095,6 +2104,48 @@ std::u8string detail::ExecutionStaging::name(const ExecutionRunId& run, std::siz
+     return result;
+ }
+ 
++ContentDigest detail::hash_scan_file(const fs::path& root, const FileEntry& entry, ScanFault fault)
++{
++#if defined(__linux__) || defined(_WIN32)
++    const auto parent_path = root / entry.relative_path.parent_path();
++    const auto chain = open_store_chain(parent_path);
++    if (chain.empty())
++        throw ExecutionJournalError("scan parent disappeared before hashing");
++    const auto& parent = chain.back();
++    const auto name = entry.relative_path.filename();
++    const auto object = open_live_object(parent, name);
++    if (!object || live_type(object) != EntryType::regular_file)
++        throw ExecutionJournalError("scan entry changed type before hashing");
++    const auto identity = directory_identity(object);
++    const auto data = open_live_data(parent, name, object);
++    const auto before = object_stamp(data);
++    if (before.modified != detail::preview_timestamp(entry))
++        throw ExecutionJournalError("scan timestamps changed before hashing");
++    const auto inject = [&]
++    {
++        if (fault)
++            if (const auto error = fault(ScanOperation::hash_file, entry.relative_path))
++                io_error("cannot hash scan entry", error);
++    };
++    // Empty files do not call the chunk callback.
++    if (*entry.size == 0)
++        inject();
++    const auto content = hash_live_data(data, *entry.size, inject);
++    const auto named = open_live_object(parent, name);
++    const auto current_chain = open_store_chain(parent_path);
++    if (!named || directory_identity(named) != identity || object_stamp(data) != before
++        || current_chain.size() != chain.size()
++        || !std::ranges::equal(chain, current_chain, same_live_object))
++        throw ExecutionJournalError("scan entry or parent changed while hashing");
++    return content.sha256;
++#else
++    (void)root;
++    (void)entry;
++    (void)fault;
++    io_error("SHA-256 scan requires handle-relative file access", std::make_error_code(std::errc::not_supported));
++#endif
++}
++
+ #if defined(__linux__) || defined(_WIN32)
+ 
+ ExpectedPresent inspect_execution_object(const fs::path& root, const RelativePath& relative_path)
+@@ -2147,6 +2198,9 @@ void require_matching_scan(const ScanResult& scan, const ExecutionInventory& inv
+             mismatch("object type");
+         if (size != entry.size)
+             mismatch("file size");
++        if (entry.type == EntryType::regular_file
++            && (!entry.sha256 || !evidence.observed.content || *entry.sha256 != evidence.observed.content->sha256))
++            mismatch("SHA-256");
+         if (detail::preview_timestamp(entry) != evidence.modified)
+             mismatch("last-write timestamp");
+     }
+@@ -2950,7 +3004,7 @@ struct ExecutionJournalSession::Impl
+     void perform_directory_removal(PreparedExecutionOperation::Impl& pinned, bool resuming);
+ #endif
+ 
+-    PairSnapshot verified_result() const
++    PairSnapshot verified_result(std::uint32_t wire_version = 2) const
+     {
+         if (!current->operations_completed() || !current->expected_inventory())
+             throw ExecutionJournalError("publication requires a completed plan with approved inventory evidence");
+@@ -2987,7 +3041,7 @@ struct ExecutionJournalSession::Impl
+             verify_displaced(*checked, &target);
+         }
+ 
+-        auto snapshot = inventory_snapshot(binding, observed);
++        auto snapshot = inventory_snapshot(binding, observed, wire_version);
+ 
+         for (std::size_t i = 0; i < approval.operations().size(); ++i)
+         {
+@@ -3011,15 +3065,15 @@ struct ExecutionJournalSession::Impl
+         return snapshot;
+     }
+ 
+-    std::uint64_t require_published(const ExecutionJournal& journal) const
++    PairSnapshot require_published(const ExecutionJournal& journal) const
+     {
+         const auto& binding = journal.approval().binding();
+         const auto generation = binding.previous_generation.value_or(0) + 1;
+-        const auto installed = load_current_snapshot(store, binding.pair);
++        auto installed = load_current_snapshot(store, binding.pair);
+         if (!installed || installed->generation != generation || !journal.publication_digest()
+             || detail::execution_sha256(serialize_snapshot(*installed)) != *journal.publication_digest())
+             throw ExecutionJournalError("CURRENT does not match the recorded publication intent");
+-        return generation;
++        return std::move(*installed);
+     }
+ 
+     std::unique_ptr<PreparedExecutionOperation::Impl> prepare_cleanup(const CleanupTarget& target) const
+@@ -4338,8 +4392,8 @@ ExecutionRecoveryAssessment ExecutionJournalSession::assess_recovery() const
+         {
+             if (assessment.current_generation != next)
+                 throw ExecutionJournalError("CURRENT does not establish that the recorded publication succeeded");
+-            (void)impl_->require_published(*journal);
+-            const auto verified = impl_->verified_result();
++            const auto published = impl_->require_published(*journal);
++            const auto verified = impl_->verified_result(published.wire_version);
+             if (detail::execution_sha256(serialize_snapshot(verified)) != journal->publication_digest())
+                 throw ExecutionJournalError("live inventories do not match the recorded publication");
+             assessment.disposition = RecoveryDisposition::confirm_publication;
+@@ -4463,10 +4517,11 @@ void ExecutionJournalSession::reconcile_publication(ExecutionRunId run_id)
+     const auto& journal = *impl_->current;
+     if (journal.state() != ExecutionRunState::publishing && journal.state() != ExecutionRunState::publication_uncertain)
+         throw ExecutionJournalError("journal has no unresolved publication to confirm");
+-    const auto verified = impl_->verified_result();
++    const auto published = impl_->require_published(journal);
++    const auto verified = impl_->verified_result(published.wire_version);
+     if (detail::execution_sha256(serialize_snapshot(verified)) != journal.publication_digest())
+         throw ExecutionJournalError("live inventories do not match the recorded publication");
+-    const auto generation = impl_->require_published(journal);
++    const auto generation = published.generation;
+ #ifdef __linux__
+     const auto snapshot = open_relative(impl_->store, generation_filename(generation), false);
+     const auto marker = open_relative(impl_->store, "CURRENT", false);
+@@ -4530,7 +4585,7 @@ ExecutionCleanupAssessment ExecutionJournalSession::assess_cleanup() const
+         throw ExecutionJournalError("execution journal changed on disk");
+ 
+     const auto targets = journal->cleanup_targets();
+-    ExecutionCleanupAssessment assessment{journal->run_id(), impl_->require_published(*journal), {}};
++    ExecutionCleanupAssessment assessment{journal->run_id(), impl_->require_published(*journal).generation, {}};
+     if (targets.empty())
+         return assessment;
+ 
+diff --git a/src/sync_preview.cpp b/src/sync_preview.cpp
+index 05333fa..036eef5 100644
+--- a/src/sync_preview.cpp
++++ b/src/sync_preview.cpp
+@@ -67,6 +67,7 @@ struct ScanEvidence
+             switch (issue.operation)
+             {
+             case ScanOperation::inspect_entry: inspection_errors.insert(issue.relative_path); break;
++            case ScanOperation::hash_file:
+             case ScanOperation::read_file_size:
+             case ScanOperation::read_last_write_time: metadata_errors.insert(issue.relative_path); break;
+             case ScanOperation::open_directory:
+@@ -244,6 +245,8 @@ ChangeKind compare_entry(ScanEntryState state, const SnapshotEntry* before, cons
+         return ChangeKind::unknown;
+     if (!now)
+         return before ? ChangeKind::deleted : ChangeKind::unchanged;
++    if (now->type == EntryType::regular_file && (!now->size || !now->sha256))
++        return ChangeKind::unknown;
+     if (!before)
+         return ChangeKind::added;
+     if (before->type != now->type)
+@@ -253,13 +256,9 @@ ChangeKind compare_entry(ScanEntryState state, const SnapshotEntry* before, cons
+     if (now->type != EntryType::regular_file)
+         return ChangeKind::unknown;
+ 
+-    const auto time = snapshot_time(*now);
+-    if ((before->size && now->size && *before->size != *now->size)
+-        || (before->last_write_time && time && *before->last_write_time != *time))
+-        return ChangeKind::modified;
+-    if (!before->size || !now->size || !before->last_write_time || !time)
++    if (!before->sha256 || !before->size || (before->sha256 == now->sha256 && before->size != now->size))
+         return ChangeKind::unknown;
+-    return ChangeKind::unchanged;
++    return *before->sha256 == *now->sha256 ? ChangeKind::unchanged : ChangeKind::modified;
+ }
+ 
+ SideChange compare_side(const ScanEvidence& evidence, const Entries& entries, const fs::path& path,
+@@ -306,6 +305,16 @@ void decide(WorkEntry& entry, SyncMode mode)
+     const auto& r = preview.right;
+     if (l.observed == ScanEntryState::unknown || r.observed == ScanEntryState::unknown)
+         return block(preview, PreviewReason::unknown_scan);
++    const auto* left_file = entry.current[index(left)];
++    const auto* right_file = entry.current[index(right)];
++    if (left_file && right_file && left_file->type == EntryType::regular_file
++        && right_file->type == EntryType::regular_file && left_file->sha256 && right_file->sha256
++        && left_file->sha256 == right_file->sha256 && left_file->size && left_file->size == right_file->size)
++    {
++        if (l.change == ChangeKind::unknown || r.change == ChangeKind::unknown)
++            preview.reason = PreviewReason::identical_contents;
++        return;
++    }
+     if (l.change == ChangeKind::unknown || r.change == ChangeKind::unknown)
+     {
+         const auto unsupported = [](const SideChange& side)
+@@ -523,6 +532,8 @@ bool detail::is_installation_preview(const SyncPreview& preview)
+     return complete(preview.left_scan) && complete(preview.right_scan)
+         && std::ranges::all_of(preview.entries, [](const PreviewEntry& entry)
+         {
++            if (entry.status == PreviewStatus::no_action && entry.reason == PreviewReason::identical_contents)
++                return !entry.operation;
+             if (entry.status == PreviewStatus::blocked || entry.status == PreviewStatus::conflict
+                 || entry.left.change == ChangeKind::unknown || entry.right.change == ChangeKind::unknown)
+                 return false;
+diff --git a/tests/directory_scanner_tests.cpp b/tests/directory_scanner_tests.cpp
+index 5d595b7..9a02ed3 100644
+--- a/tests/directory_scanner_tests.cpp
++++ b/tests/directory_scanner_tests.cpp
+@@ -456,6 +456,57 @@ bool test_metadata_errors()
+         "metadata failures are local and preserve observations of other entries");
+ }
+ 
++bool test_hash_scan_errors()
++{
++    TemporaryDirectory directory;
++    std::ofstream(directory.path() / "fail.txt") << "abc";
++    std::ofstream(directory.path() / "good.txt") << "abc";
++    const auto result = synctoy::detail::scan_directory(directory.path(),
++        [](ScanOperation operation, const fs::path& path)
++        {
++            return operation == ScanOperation::hash_file && path == "fail.txt"
++                ? std::make_error_code(std::errc::permission_denied) : std::error_code{};
++        });
++    constexpr synctoy::ContentDigest expected{
++        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
++        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
++    };
++    const auto fail = std::ranges::find(result.entries, fs::path("fail.txt"), &synctoy::FileEntry::relative_path);
++    const auto good = std::ranges::find(result.entries, fs::path("good.txt"), &synctoy::FileEntry::relative_path);
++    return check(fail != result.entries.end() && !fail->sha256 && good != result.entries.end()
++        && good->sha256 == expected && result.entry_state("fail.txt") == ScanEntryState::unknown
++        && has_issue(result, ScanOperation::hash_file, "fail.txt", std::errc::permission_denied),
++        "hash read failure is isolated and a readable sibling has the expected digest");
++}
++
++#ifdef __linux__
++fs::path hash_mutation_path;
++bool test_mutation_during_hash()
++{
++    TemporaryDirectory directory;
++    hash_mutation_path = directory.path() / "race.txt";
++    std::ofstream(hash_mutation_path) << std::string(128 * 1024, 'x');
++    const auto result = synctoy::detail::scan_directory(directory.path(),
++        [](ScanOperation operation, const fs::path&)
++        {
++            if (operation == ScanOperation::hash_file)
++            {
++                const auto time = fs::last_write_time(hash_mutation_path);
++                std::fstream file(hash_mutation_path, std::ios::in | std::ios::out | std::ios::binary);
++                file.exceptions(std::ios::failbit | std::ios::badbit);
++                file.put('y');
++                file.close();
++                fs::last_write_time(hash_mutation_path, time);
++            }
++            return std::error_code{};
++        });
++    return check(result.entries.size() == 1 && !result.entries.front().sha256
++        && result.entry_state("race.txt") == ScanEntryState::unknown
++        && has_issue(result, ScanOperation::hash_file, "race.txt", std::errc::state_not_recoverable),
++        "a file changed during hashing is unknown even with restored mtime and unchanged size");
++}
++#endif
++
+ bool test_symlink_root()
+ {
+     TemporaryDirectory directory;
+@@ -502,6 +553,10 @@ int main()
+         test_unreadable_subdirectory,
+         test_interrupted_enumeration,
+         test_metadata_errors,
++        test_hash_scan_errors,
++#ifdef __linux__
++        test_mutation_during_hash,
++#endif
+         test_symlink_root
+     };
+ 
+diff --git a/tests/execution_journal_tests.cpp b/tests/execution_journal_tests.cpp
+index 822e1d4..d74b460 100644
+--- a/tests/execution_journal_tests.cpp
++++ b/tests/execution_journal_tests.cpp
+@@ -4,6 +4,7 @@
+ #include "snapshot_binary.h"
+ #include "directory_scanner_test_access.h"
+ #include "execution_preview.h"
++#include "execution_hash.h"
+ #include "execution_staging.h"
+ #include "snapshot_store_test_access.h"
+ 
+@@ -458,6 +459,62 @@ private:
+     fs::path root;
+ };
+ 
++void test_confirm_legacy_publication()
++{
++    Fixture temp;
++    Fixture::write(temp.right_root() / "note", "abc");
++    PairSnapshot legacy;
++    std::vector<std::uint8_t> intent;
++    {
++        ExecutionJournalSession session(temp.coordinator(), temp.store());
++        session.start(run, ExecutionApproval(temp.context(session), {}));
++        legacy = session.verify_result();
++        legacy.wire_version = 1;
++        legacy.left.entries.front().sha256.reset();
++        legacy.right.entries.front().sha256.reset();
++        auto journal = *session.journal();
++        journal.prepare_publication(detail::execution_sha256(serialize_snapshot(legacy)));
++        intent = serialize_execution_journal(journal);
++    }
++    Fixture::write(temp.journal(), std::string_view(reinterpret_cast<const char*>(intent.data()), intent.size()));
++    const SnapshotStore store(temp.store());
++    check(std::holds_alternative<Published>(store.publish(legacy, std::nullopt)),
++        "cannot prepare visible v1 publication");
++    ExecutionJournalSession session(temp.coordinator(), temp.store(), ExecutionSessionMode::recovery_only);
++    const auto assessment = session.assess_recovery();
++    check(assessment.disposition == RecoveryDisposition::confirm_publication,
++        "visible v1 publication cannot be confirmed");
++    check(std::holds_alternative<Published>(session.resume_recovery(assessment))
++        && session.journal()->state() == ExecutionRunState::committed && store.load_latest(temp.sync_pair()) == legacy,
++        "confirming the legacy intent changed its published snapshot");
++}
++
++void test_legacy_baseline_refresh()
++{
++    Fixture temp;
++    Fixture::write(temp.right_root() / "note", "abc");
++    const auto pair = temp.sync_pair();
++    const SnapshotEntry note{{u8"note"}, EntryType::regular_file, 3, {}};
++    const PairSnapshot legacy{pair, 1, {{note}}, {{note}}, 1};
++    SnapshotStore store(temp.store());
++    check(std::holds_alternative<Published>(store.publish(legacy, std::nullopt)), "cannot seed v1 baseline");
++
++    const auto baseline = store.load_latest(pair);
++    const auto left = scan_directory(temp.left_root());
++    const auto right = scan_directory(temp.right_root());
++    const auto plan = detail::approve_installations(temp.coordinator(), temp.store(), pair, SyncMode::echo,
++        baseline, left, right);
++    check(plan.approval.operations().empty(), "v1 refresh proposed an installation");
++    ExecutionJournalSession session(temp.coordinator(), temp.store(), plan.approval.binding(), plan.coordinator);
++    session.start(another_run, plan.approval);
++    const auto verified = session.verify_result();
++    check(verified.wire_version == 2 && verified.left.entries.front().sha256 == left.entries.front().sha256
++        && verified.right.entries.front().sha256 == right.entries.front().sha256
++        && verified.left.entries.front().sha256, "v1 baseline was not replaced with verified digests");
++    check(std::holds_alternative<Published>(session.publish(verified)) && store.load_latest(pair) == verified,
++        "verified snapshot-only refresh did not publish v2");
++}
++
+ void test_generation_conflict()
+ {
+     Fixture temp;
+@@ -3073,6 +3130,8 @@ int main(int argc, char* argv[])
+         {"v5 journals remain readable", test_v5_journal_without_backup_is_readable},
+ #if defined(__linux__) || defined(_WIN32)
+         {"generation conflict and same-process publication", test_generation_conflict},
++        {"legacy baseline refresh", test_legacy_baseline_refresh},
++        {"legacy publication intent confirmation", test_confirm_legacy_publication},
+         {"execution lock excludes other stores", test_coordinator_excludes_other_stores},
+         {"interrupted run is visible and blocked", test_reopened_journal_requires_recovery},
+         {"corrupt on-disk journal stops the session", test_corrupt_journal_stops_session},
+diff --git a/tests/snapshot_tests.cpp b/tests/snapshot_tests.cpp
+index e29b6d3..ce8b9dc 100644
+--- a/tests/snapshot_tests.cpp
++++ b/tests/snapshot_tests.cpp
+@@ -161,18 +161,52 @@ Bytes one_entry(std::u8string_view name, std::uint8_t type = 1, std::uint8_t fla
+ 
+ void test_empty_wire()
+ {
+-    require(serialize_snapshot(empty_snapshot) == empty_wire, "fixture bytes changed");
+-    require(deserialize_snapshot(empty_wire, pair, 7) == empty_snapshot, "empty inventory mismatch");
++    auto legacy = empty_snapshot;
++    legacy.wire_version = 1;
++    require(serialize_snapshot(legacy) == empty_wire, "fixture bytes changed");
++    require(deserialize_snapshot(empty_wire, pair, 7) == legacy, "empty inventory mismatch");
+ }
+ 
+ void test_pre_epoch_wire()
+ {
+     auto expected = empty_snapshot;
++    expected.wire_version = 1;
+     expected.left.entries = {{{u8"clock"}, EntryType::regular_file, {}, SnapshotTime{-1, 750'000'000}}};
+     require(deserialize_snapshot(pre_epoch_wire, pair, 7) == expected, "pre-epoch fixture decoded incorrectly");
+     require(serialize_snapshot(expected) == pre_epoch_wire, "pre-epoch fixture bytes changed");
+ }
+ 
++void test_digest_wire()
++{
++    auto entry = one_entry(u8"hash", 1, 5);
++    entry.insert(entry.end(), 8, 0); // size
++    ContentDigest digest{};
++    for (std::size_t i = 0; i < digest.size(); ++i)
++        digest[i] = static_cast<std::uint8_t>(i);
++    entry.insert(entry.end(), digest.begin(), digest.end());
++    auto bytes = put_entries(entry, 1);
++    set_u32(bytes, version_offset, 2);
++    set_checksum(bytes);
++    auto expected = empty_snapshot;
++    expected.left.entries = {{{u8"hash"}, EntryType::regular_file, 0, {}, digest}};
++    require(serialize_snapshot(expected) == bytes, "v2 digest wire layout differs");
++    require(deserialize_snapshot(bytes, pair, 7) == expected, "v2 digest was not decoded");
++
++    bytes = put_entries(entry, 1);
++    expect_invalid(bytes, "unknown metadata flag");
++    entry.pop_back();
++    bytes = put_entries(entry, 1);
++    set_u32(bytes, version_offset, 2);
++    set_checksum(bytes);
++    expect_invalid(bytes);
++    auto directory = one_entry(u8"hash", 2, 4);
++    directory.insert(directory.end(), digest.begin(), digest.end());
++    bytes = put_entries(directory, 1);
++    set_u32(bytes, version_offset, 2);
++    set_checksum(bytes);
++    expect_invalid(bytes, "SHA-256 requires a regular file");
++}
++
+ void test_round_trip()
+ {
+     auto input = empty_snapshot;
+@@ -239,7 +273,7 @@ void test_integrity()
+     bytes.front() ^= 1;
+     expect_invalid(bytes, "invalid snapshot magic");
+     bytes = empty_wire;
+-    set_u32(bytes, version_offset, 2);
++    set_u32(bytes, version_offset, 3);
+     set_checksum(bytes);
+     expect_invalid(bytes, "unsupported snapshot format version");
+ 
+@@ -316,6 +350,7 @@ void test_paths_and_metadata()
+ void test_path_boundaries()
+ {
+     auto input = empty_snapshot;
++    input.wire_version = 1;
+     auto& entry = input.left.entries.emplace_back();
+     auto& path = entry.relative_path;
+     path.assign(256, u8"a");
+@@ -415,6 +450,7 @@ int main()
+     const std::pair<const char*, void (*)()> tests[]{
+         {"empty snapshot wire format", test_empty_wire},
+         {"pre-epoch timestamp wire format", test_pre_epoch_wire},
++        {"v2 digest wire format", test_digest_wire},
+         {"populated snapshot round trip", test_round_trip},
+         {"pair and generation validation", test_pair_and_generation},
+         {"CRC, truncation and version", test_integrity},
+diff --git a/tests/sync_preview_tests.cpp b/tests/sync_preview_tests.cpp
+index 1d87e40..85a9a74 100644
+--- a/tests/sync_preview_tests.cpp
++++ b/tests/sync_preview_tests.cpp
+@@ -45,11 +45,19 @@ fs::file_time_type native_time(std::int64_t sec, unsigned millis = 0)
+ #endif
+ }
+ 
++constexpr ContentDigest fixture_digest{
++    0x84, 0xd8, 0x98, 0x77, 0xf0, 0xd4, 0x04, 0x1e,
++    0xfb, 0x6b, 0xf9, 0x1a, 0x16, 0xf0, 0x24, 0x8f,
++    0x2f, 0xd5, 0x73, 0xe6, 0xaf, 0x05, 0xc1, 0x9f,
++    0x96, 0xbe, 0xdb, 0x9f, 0x88, 0x2f, 0x78, 0x82
++};
++
+ FileEntry observed(fs::path path, EntryType type = regular, std::uint64_t size = 10,
+                    std::int64_t sec = 5, unsigned millis = 0)
+ {
+     return {std::move(path), type, type == regular ? std::optional<std::uintmax_t>{size} : std::nullopt,
+-        type == regular || type == directory ? std::optional{native_time(sec, millis)} : std::nullopt};
++        type == regular || type == directory ? std::optional{native_time(sec, millis)} : std::nullopt,
++        type == regular ? std::optional{ContentDigest{static_cast<std::uint8_t>(size)}} : std::nullopt};
+ }
+ 
+ SnapshotEntry saved(const fs::path& path, EntryType type = regular, std::uint64_t size = 10,
+@@ -60,7 +68,10 @@ SnapshotEntry saved(const fs::path& path, EntryType type = regular, std::uint64_
+         entry.relative_path.push_back(part.u8string());
+     entry.type = type;
+     if (type == regular)
++    {
+         entry.size = size;
++        entry.sha256 = ContentDigest{static_cast<std::uint8_t>(size)};
++    }
+     if (type == regular || type == directory)
+         entry.last_write_time = SnapshotTime{sec, millis * 1'000'000};
+     return entry;
+@@ -156,7 +167,9 @@ void test_both_changed()
+     const auto baseline = history({saved("edit"), saved("edit-delete"), saved("deleted")},
+         {saved("edit"), saved("edit-delete"), saved("deleted")});
+     const auto l = scan({observed("edit", regular, 15), observed("edit-delete", regular, 16), observed("added")});
+-    const auto r = scan({observed("edit", regular, 15), observed("added")});
++    auto r = scan({observed("edit", regular, 15), observed("added")});
++    r.entries[0].sha256 = ContentDigest{42};
++    r.entries[1].sha256 = ContentDigest{43};
+     for (const auto mode : {sync, echo, contribute})
+     {
+         const auto preview = make_sync_preview(mode, l, r, &baseline);
+@@ -169,11 +182,32 @@ void test_both_changed()
+     }
+ }
+ 
++void test_hash_classification()
++{
++    const auto before = history({saved("same-size")}, {saved("same-size")});
++    auto l = scan({observed("same-size")});
++    auto r = l;
++    l.entries[0].sha256 = ContentDigest{27};
++    operation(make_sync_preview(sync, l, r, &before), "same-size", PreviewOperation::copy_file, right);
++    operation(make_sync_preview(sync, r, l, &before), "same-size", PreviewOperation::copy_file, left);
++    r.entries[0].sha256 = ContentDigest{28};
++    result(make_sync_preview(sync, l, r, &before), "same-size", PreviewStatus::conflict, PreviewReason::both_changed);
++    auto legacy = before;
++    legacy.wire_version = 1;
++    legacy.left.entries[0].sha256.reset();
++    legacy.right.entries[0].sha256.reset();
++    result(make_sync_preview(sync, l, r, &legacy), "same-size", PreviewStatus::blocked, PreviewReason::insufficient_metadata);
++    r.entries[0].sha256 = l.entries[0].sha256;
++    result(make_sync_preview(sync, l, r, &before), "same-size", PreviewStatus::no_action, PreviewReason::none);
++    result(make_sync_preview(sync, l, r, &legacy), "same-size", PreviewStatus::no_action, PreviewReason::identical_contents);
++}
++
+ void test_first_run()
+ {
+     const auto l = scan({observed("left-only"), observed("shared"), observed("dir", directory),
+         observed("dir/child")});
+-    const auto r = scan({observed("right-only"), observed("shared"), observed("dir", directory)});
++    auto r = scan({observed("right-only"), observed("shared"), observed("dir", directory)});
++    r.entries[1].sha256 = ContentDigest{42};
+     for (const auto mode : {sync, echo, contribute})
+     {
+         const auto preview = make_sync_preview(mode, l, r);
+@@ -246,17 +280,16 @@ void test_scan_failures()
+ void test_metadata_and_types()
+ {
+     auto missing = saved("limited");
+-    missing.last_write_time.reset();
++    missing.sha256.reset();
+     const auto baseline = history({saved("time", regular, 10, -1, 750), missing,
+         saved("dir", directory)}, {saved("time", regular, 10, -1, 750), missing, saved("dir", directory)});
+     const auto r = scan({observed("time", regular, 10, -1, 750), observed("limited"), observed("dir", directory)});
+-    const auto l = scan({observed("time", regular, 10, -1, 751), observed("limited"),
++    auto l = scan({observed("time", regular, 10, -1, 751), observed("limited"),
+         observed("dir", directory, 0, 100)});
++    l.entries[1].sha256.reset();
+     const auto preview = make_sync_preview(sync, l, r, &baseline);
+-    check(row(preview, "time").right.change == ChangeKind::unchanged, "pre-epoch time comparison failed");
+-    operation(preview, "time", PreviewOperation::copy_file, right);
+     result(preview, "limited", PreviewStatus::blocked, PreviewReason::insufficient_metadata);
+-    check(preview.entries.size() == 2, "directory timestamp caused a modification");
++    check(preview.entries.size() == 1, "identical content produced a change due to timestamps");
+ 
+     const auto before = history({saved("switch", directory), saved("switch/child")},
+         {saved("switch", directory), saved("switch/child")});
+@@ -304,6 +337,7 @@ void test_directory_operations()
+ 
+     auto edited = scan(tree);
+     edited.entries[1].size = 20;
++    edited.entries[1].sha256 = ContentDigest{20};
+     const auto concurrent = make_sync_preview(echo, scan({}), edited, &baseline);
+     result(concurrent, "tree", PreviewStatus::blocked, PreviewReason::directory_contents);
+     result(concurrent, "tree/child", PreviewStatus::conflict, PreviewReason::both_changed);
+@@ -395,7 +429,9 @@ void test_real_scans_and_loaded_snapshot()
+ 
+     for (const auto side : {"left", "right", "store"})
+         fs::create_directory(path / side);
+-    const auto snapshot = history({saved("file")}, {saved("file")});
++    auto entry = saved("file");
++    entry.sha256 = fixture_digest;
++    const auto snapshot = history({entry}, {entry});
+     const SnapshotStore store(path / "store");
+ #if defined(__linux__) || defined(_WIN32)
+     const auto published = store.publish({pair, 1, snapshot.left, snapshot.right}, std::nullopt);
+@@ -445,7 +481,10 @@ void make_cli_fixture()
+     write("left root/denied/old.txt", "0123456789");
+     write("right root/denied/old.txt", "0123456789");
+ 
+-    const auto entries = {saved("conflict.txt"), saved("denied", directory), saved("denied/old.txt"), saved("old.txt")};
++    auto denied_old = saved("denied/old.txt");
++    auto old = saved("old.txt");
++    denied_old.sha256 = old.sha256 = fixture_digest;
++    const auto entries = {saved("conflict.txt"), saved("denied", directory), denied_old, old};
+     const auto before = history(entries, entries);
+     const auto result = SnapshotStore("store").publish({cli_pair, 1, before.left, before.right}, std::nullopt);
+     check(std::holds_alternative<Published>(result), "could not publish CLI fixture");
+@@ -472,6 +511,7 @@ int main(int argc, char* argv[])
+     const std::pair<const char*, void (*)()> tests[]{
+         {"change classification and modes", test_change_modes},
+         {"concurrent changes", test_both_changed},
++        {"SHA-256 classification", test_hash_classification},
+         {"first run", test_first_run},
+         {"scan failures and known siblings", test_scan_failures},
+         {"metadata and type changes", test_metadata_and_types},
