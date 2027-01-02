@@ -1,0 +1,7 @@
+clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)
+Target: x86_64-w64-windows-gnu
+Thread model: posix
+InstalledDir: /workspace/scratch/work/windows-toolchain/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin
+Configuration file: /workspace/scratch/work/windows-toolchain/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-windows-gnu.cfg
+Windows x64 cross-build with -Wall -Wextra -Wpedantic -Werror
+exit=0

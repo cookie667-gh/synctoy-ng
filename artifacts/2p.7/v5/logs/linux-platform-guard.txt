@@ -1,0 +1,6 @@
+Exception: /workspace/scratch/work/2p7-v2-publish.BCrYuyBT/artifacts/2p.7/v5/run-native.ps1:10
+Line |
+  10 |  … atform -ne [PlatformID]::Win32NT) { throw 'Native Windows required' }
+     |                                        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     | Native Windows required
+exit=1
