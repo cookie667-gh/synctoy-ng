@@ -1,0 +1,23 @@
+Results: /tmp/2p7 verification.sR195x3t/2p7-55cf98dd4e004079a6259a71b1932f28
+Checkout verified: 0ebda991f6008855bf29da0c6ec52d402534ea61 (188 files)
+Checkout verified: 0ebda991f6008855bf29da0c6ec52d402534ea61 (188 files)
+Checkout verified: 0ebda991f6008855bf29da0c6ec52d402534ea61 (188 files)
+Checkout verified: 0ebda991f6008855bf29da0c6ec52d402534ea61 (188 files)
+Checkout verified: c838566b7d61e08e88714f6c7f7ba9dd65ea1336 (184 files)
+Checkout verified: c838566b7d61e08e88714f6c7f7ba9dd65ea1336 (184 files)
+Checkout verified: c838566b7d61e08e88714f6c7f7ba9dd65ea1336 (184 files)
+
+Configuration Check                              Status  ExitCode Detail
+------------- -----                              ------  -------- ------
+Debug         build                              NOT RUN          
+Debug         exchange-restart-install           NOT RUN          
+Debug         exchange-restart-collision         NOT RUN          
+Debug         exchange-restart-already-installed NOT RUN          
+Release       build                              NOT RUN          
+Release       exchange-restart-install           NOT RUN          
+Release       exchange-restart-collision         NOT RUN          
+Release       exchange-restart-already-installed NOT RUN          
+
+
+Preparation PASS; configure NOT RUN; native NOT RUN
+Summary: /tmp/2p7 verification.sR195x3t/2p7-55cf98dd4e004079a6259a71b1932f28/summary.json

@@ -1,0 +1,8 @@
+clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)
+Target: x86_64-w64-windows-gnu
+Thread model: posix
+InstalledDir: /workspace/scratch/work/windows-toolchain/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin
+Configuration file: /workspace/scratch/work/windows-toolchain/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-windows-gnu.cfg
+x86_64-w64-mingw32-clang++ -std=c++20 -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -D_MSC_FULL_VER=0 -municode -Wall -Wextra -Wpedantic ntfs_lock_probe.cpp -lktmw32 -lole32 -ladvapi32
+/tmp/2p7 verification.sR195x3t/2p7-55cf98dd4e004079a6259a71b1932f28/repo/../ntfs_lock_probe.exe: PE32+ executable for MS Windows 6.00 (console), x86-64, 13 sections
+exit=0

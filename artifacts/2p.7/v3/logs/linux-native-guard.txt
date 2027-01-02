@@ -1,0 +1,17 @@
+Results: /tmp/2p7 verification.sR195x3t/2p7-e8b3529700ea4eb8b229fba54c497c32
+Native mode requires Windows. Use -PrepareOnly for checkout verification.
+
+Configuration Check                              Status  ExitCode Detail
+------------- -----                              ------  -------- ------
+Debug         build                              NOT RUN          
+Debug         exchange-restart-install           NOT RUN          
+Debug         exchange-restart-collision         NOT RUN          
+Debug         exchange-restart-already-installed NOT RUN          
+Release       build                              NOT RUN          
+Release       exchange-restart-install           NOT RUN          
+Release       exchange-restart-collision         NOT RUN          
+Release       exchange-restart-already-installed NOT RUN          
+
+
+Preparation NOT RUN; configure NOT RUN; native NOT RUN
+Summary: /tmp/2p7 verification.sR195x3t/2p7-e8b3529700ea4eb8b229fba54c497c32/summary.json

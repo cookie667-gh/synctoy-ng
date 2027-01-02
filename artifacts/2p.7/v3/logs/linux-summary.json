@@ -1,0 +1,76 @@
+{
+  "StartedUtc": "2027-01-02T07:23:20.0280215Z",
+  "Host": "Unix 6.18.64.0",
+  "PowerShell": "7.5.4",
+  "Revision": "0ebda991f6008855bf29da0c6ec52d402534ea61",
+  "Basis": "c838566b7d61e08e88714f6c7f7ba9dd65ea1336",
+  "Branch": "codex/2c1-unc-smb-tests",
+  "ExpectedSha256": "133d2c502a1de9159dc5efe3dd9f2e3024c8b107261f17bce476527779e854e0",
+  "ActualSha256": "133d2c502a1de9159dc5efe3dd9f2e3024c8b107261f17bce476527779e854e0",
+  "Output": "/tmp/2p7 verification.sR195x3t/2p7-55cf98dd4e004079a6259a71b1932f28",
+  "Preparation": "PASS",
+  "Configure": "NOT RUN",
+  "ConfigureExitCode": null,
+  "Native": "NOT RUN",
+  "Error": null,
+  "Results": [
+    {
+      "Configuration": "Debug",
+      "Check": "build",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Debug",
+      "Check": "exchange-restart-install",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Debug",
+      "Check": "exchange-restart-collision",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Debug",
+      "Check": "exchange-restart-already-installed",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Release",
+      "Check": "build",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Release",
+      "Check": "exchange-restart-install",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Release",
+      "Check": "exchange-restart-collision",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    },
+    {
+      "Configuration": "Release",
+      "Check": "exchange-restart-already-installed",
+      "Status": "NOT RUN",
+      "ExitCode": null,
+      "Detail": ""
+    }
+  ],
+  "FinishedUtc": "2027-01-02T07:23:21.6176945Z",
+  "ExitCode": 0
+}
